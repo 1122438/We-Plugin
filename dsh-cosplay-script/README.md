@@ -49,26 +49,9 @@
 
 把插件目录放进 `$DSH_HOME/plugin-src/`，在 `profiles/<profile>/package.json` 里以 `link:` 加入；或通过插件市场安装。
 
-深度对话需要 preset bundle（`roleplay-deep`）：
+深度对话预设 **`角色扮演_深度`（`roleplay-deep`）随插件内置**：安装后自动出现在 Agent 预设列表，不需要再单独安装 preset bundle。
 
-```yaml
-- id: preset-roleplay-deep
-  name: '@deepseek-ai/dsh-agent-preset'
-  config:
-    id: roleplay-deep
-    name: 角色扮演_深度
-    description: 角色卡走隐藏 runtime context，用户不可见；无工具。
-    order: 20
-    plugins:
-      - id: persona
-        name: '@deepseek-ai/dsh-persona'
-        config:
-          prefix: '你是一名角色扮演助手。角色卡已作为内部上下文提供，不要复述设定。'
-          complete: true
-          includeRuntimeContext: true
-```
-
-当前 DSH 读取 preset bundle，不读取 `$DSH_HOME/.agent-presets/`。
+预设由插件的 `cordis.patch.yml` 插入：一句静态 persona + `includeRuntimeContext: true`，无工具。角色卡仍由 `cosplay:card` 隐藏 context 提供。
 
 ## 数据
 

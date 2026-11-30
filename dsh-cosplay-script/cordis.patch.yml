@@ -13,3 +13,17 @@
 - insert:
     - id: cosplay-core
       name: 'dsh-cosplay-script'
+    - id: preset-roleplay-deep
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: roleplay-deep
+        name: 角色扮演_深度
+        description: 角色卡走隐藏 runtime context，用户不可见；无工具，适合沉浸扮演。
+        order: 20
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: '你是一名角色扮演助手。角色卡已作为内部上下文提供，不要复述设定。'
+              complete: true
+              includeRuntimeContext: true

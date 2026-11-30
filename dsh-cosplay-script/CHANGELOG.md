@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.1（2026-11-30）
+
+- **深度对话预设内置**：`roleplay-deep`（角色扮演_深度）现在由插件自己的 `cordis.patch.yml` 插入，安装即用，不再依赖单独的 preset bundle。
+
+- README 移除“手动安装 preset bundle”的说明。
+
+
 ## 2.0.0（2026-11-30）
 
 - 状态文件 v2：`sessions` 为 canonical，旧 `sessionStates` 读时迁移。

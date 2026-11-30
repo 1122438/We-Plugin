@@ -3,7 +3,7 @@
 DeepSeek Harness 插件集合。当前主插件：**dsh-cosplay-script（会话剧本）**。
 
 ```text
-v2.0.0 · DSH 0.2.x · MIT · zero runtime deps
+v2.0.1 · DSH 0.2.x · MIT · zero runtime deps
 ```
 
 ## 会话剧本
@@ -20,10 +20,10 @@ v2.0.0 · DSH 0.2.x · MIT · zero runtime deps
 
 ### 安装
 
-从 [Releases](https://github.com/1122438/We-Plugin/releases/latest) 下载 `dsh-cosplay-script-2.0.0.tgz`，然后：
+从 [Releases](https://github.com/1122438/We-Plugin/releases/latest) 下载 `dsh-cosplay-script-2.0.1.tgz`，然后：
 
 ```bash
-dsh plugin --profile desktop add ./dsh-cosplay-script-2.0.0.tgz
+dsh plugin --profile desktop add ./dsh-cosplay-script-2.0.1.tgz
 ```
 
 重启 DSH 后打开 设置 → 会话剧本。
