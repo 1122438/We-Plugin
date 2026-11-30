@@ -29,6 +29,8 @@ test('client: 设置页 section 能渲染（无 TDZ / 空返回）', async () =>
       }]
     },
     useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    memo: (component) => component,
     useEffect: () => {},
     useRef: (value) => ({ current: value }),
     useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
@@ -36,32 +38,25 @@ test('client: 设置页 section 能渲染（无 TDZ / 空返回）', async () =>
 
   const state = {
     enabled: true,
-    thinkingStyle: 'neutral',
-    slotSchema: [
-      { key: 'identity', title: '身份简介', maxChars: 800, format: 'text' },
-      { key: 'consciousness', title: '意识', maxChars: 600, format: 'text' },
-      { key: 'rules', title: '守则', maxChars: 400, format: 'list' },
-    ],
     roles: [{
       id: 'r1',
       name: 'R',
-      version: 5,
-      slots: { identity: 'I' },
-      core: { identity: 'I', personality: '', voice: '', rules: [] },
-      play: { style: '', examples: '' },
-      lore: [],
-      scenes: [],
+      kind: 'small',
+      small: { identity: '身份正文', consciousness: '意识正文', traits: '特质正文', voice: '语气正文', userView: '用户正文' },
+      body: '',
+      roleplayPrompt: '扮演要求',
     }],
-    sessionStates: {},
+    sessions: {},
   }
 
   let sectionRender = null
+  let resolveState
+  const statePromise = new Promise((resolve) => { resolveState = resolve })
   const remote = {
-    getState: async () => ({ ok: true, value: state }),
+    getState: () => statePromise,
     listSessions: async () => ({ ok: true, value: { ok: true, sessions: [] } }),
     upsertRole: async () => ({ ok: true, value: state }),
     setEnabled: async () => ({ ok: true, value: state }),
-    setThinkingStyle: async () => ({ ok: true, value: state }),
     bindSession: async () => ({ ok: true, value: state }),
     clearSession: async () => ({ ok: true, value: state }),
     removeRole: async () => ({ ok: true, value: state }),
@@ -100,9 +95,41 @@ test('client: 设置页 section 能渲染（无 TDZ / 空返回）', async () =>
 
   assert.equal(typeof sectionRender, 'function', '应注册 settings.section')
   const element = sectionRender()
+  // 第一帧：getState 未 resolve，走 loading 分支。
+  hooks.index = 0
+  const loadingTree = element.type(element.props)
+  const loadingHooks = hooks.index
+  assert.ok(loadingTree && loadingTree.type === 'div', 'loading 也应返回 div')
+  assert.ok(JSON.stringify(loadingTree).includes('加载中'), '第一帧应是加载中')
+
+  // 第二帧：resolve 后走 ready 分支；Hook 数必须与 loading 帧一致。
+  resolveState({ ok: true, value: state })
+  await new Promise((resolve) => setTimeout(resolve, 30))
   hooks.index = 0
   const tree = element.type(element.props)
+  const readyHooks = hooks.index
   assert.ok(tree && tree.type === 'div', 'section 应返回 div，而不是 null / 抛错')
-  const text = JSON.stringify(tree)
-  assert.ok(text.includes('身份简介'), '应按 slotSchema 渲染槽位标题')
+  assert.equal(loadingHooks, readyHooks, 'loading 与 ready 的 Hook 数量必须一致')
+  const renderDeep = (node) => {
+    if (node === null || node === undefined) return null
+    if (typeof node === 'string') return node
+    if (Array.isArray(node)) return node.map(renderDeep)
+    if (typeof node.type === 'function') return renderDeep(node.type(node.props))
+    return {
+      type: typeof node.type === 'string' ? node.type : 'component',
+      props: node.props,
+      children: (node.children || []).map(renderDeep),
+    }
+  }
+  const text = JSON.stringify(renderDeep(tree))
+  assert.ok(text.includes('身份简介'), '应渲染小卡身份字段')
+  assert.ok(text.includes('对管理员（用户）的认知'), '应渲染用户认知字段')
+  assert.ok(text.includes('扮演提示词'), '应渲染每张卡独立的扮演提示词')
+  assert.ok(text.includes('角色卡注入预览'), '应渲染角色卡注入预览入口')
+  assert.ok(text.includes('角色库类型筛选'), '角色库应有小卡/大卡切换')
+  assert.ok(text.includes('我的角色'), '用户角色应单独分组')
+  assert.ok(text.includes('cosplay:card'), '预览应标明角色卡 context')
+  assert.ok(text.includes('小卡'), '应显示卡类型')
+  assert.ok(text.includes('25~40 字符'), '总开关下应有阅读宽度提示')
+  assert.equal(text.includes('本场提示（小卡）'), false, '本场提示 UI 已下线')
 })

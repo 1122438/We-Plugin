@@ -1,7 +1,7 @@
 {
   "name": "dsh-cosplay-script",
-  "version": "1.0.1",
-  "description": "会话级角色扮演插件：固定槽位常驻系统提示词，长设定按需召回；每会话本场提示、每轮深度提示、注入预览。零运行时依赖。Session-scoped roleplay for DeepSeek Harness.",
+  "version": "1.0.2",
+  "description": "会话级角色扮演插件：小卡固定字段、大卡自由正文、每卡独立扮演提示词；卡作为隐藏 runtime context 注入，零运行时依赖。Session-scoped roleplay for DeepSeek Harness.",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -21,6 +21,7 @@
   },
   "files": [
     "src/",
+    "presets/",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
@@ -30,18 +31,21 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
-    "test": "node test/store.test.mjs && node test/host.test.mjs && node test/client-render.test.mjs",
+    "test": "node test/store.test.mjs && node test/host.test.mjs && node test/client-render.test.mjs && node test/readonly.test.mjs && node test/snapshot.test.mjs",
     "test:store": "node test/store.test.mjs",
     "test:host": "node test/host.test.mjs",
     "test:client": "node test/client-render.test.mjs",
+    "test:readonly": "node test/readonly.test.mjs",
+    "test:snapshot": "node test/snapshot.test.mjs",
     "check": "node --check src/store.js && node --check src/index.js && node --check src/client.js && node --check src/schemastery-lite.js && node --check src/tools-lite.js && node --check src/typert-lite.js",
     "verify": "npm run check && npm test",
-    "pack:check": "npm pack --dry-run"
+    "pack:check": "npm pack --dry-run",
+    "bench": "node tools/bench.mjs"
   },
   "dsh": {
     "id": "cosplay-core",
     "displayName": "会话剧本",
-    "description": "会话级角色扮演：核心槽位常驻、长条目按需召回；槽位可配置，本场提示随剧情更新，注入内容可预览。只影响绑定的会话。",
+    "description": "会话级角色扮演：小卡字段 / 大卡自由正文 / 每卡独立扮演提示词；角色卡走隐藏 context，不进聊天。只影响绑定会话。",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },

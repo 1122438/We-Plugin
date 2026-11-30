@@ -1,164 +1,80 @@
 /**
  * dsh-cosplay-script — 纯函数角色库逻辑（零依赖，可独立测试）。
  *
- * 改造版（v1.0.1 / v5）变化：
- *   1. **固定槽位 + 按需条目**：核心内容存 slots（key 固定、标题来自 slotSchema），
- *      场景/知识进 lore/scenes；旧 fields[] 在读取时迁移。
- *   2. **会话级作用域**：开关与激活角色按 session（sessionStates），另有 sessionNotes
- *      存每会话「本场提示」。
- *   3. **深度提示与示例**：play.note 每轮末尾注入，play.examples 定文风。
+ * 当前模型（v1.0.2 / 卡 v7）：
+ *   1. **小卡固定字段**：identity / consciousness / traits / voice / userView；
+ *   2. **大卡自由正文**：body；
+ *   3. **每张卡独立 roleplayPrompt**，渲染时接在卡尾；
+ *   4. **旧 v3–v5 数据只作迁移来源**：slots / fields / lore / scenes / play 读取后
+ *      合成为 small/body，不再写回。
  *
  * 状态结构（存在 cosplay-core 行的 volatile Config 里）：
- *   enabled: boolean                  # 总开关（关闭时所有会话都不扮演）
- *   thinkingStyle: neutral|role
+ *   enabled: boolean
  *   roles: [ RoleCard ]
- *   sessionStates: { [sessionId]: { roleId: string|null, enabled: boolean } }
- *
- * RoleCard：
- *   { id, name, emoji, system_prompt, fields: [ { key, label, value } ] }
- *   —— name 必填；emoji / system_prompt 可空但框始终存在；fields 可任意增删。
+ *   sessions: { [sessionId]: { roleId: string|null, enabled: boolean } }
+ *   sessionNotes: { [sessionId]: string }
  */
 
 /** 每会话本场提示的硬上限（UI、工具、存储共用）。 */
 export const SESSION_NOTE_MAX = 200
 
 /** 随插件内置的唯一默认角色（字段已迁移到 fields[] 形式）。 */
+/** 内置三张默认角色：小卡两张 + 大卡一张。 */
 export const DEFAULT_ROLES = [
   {
-    id: 'blue-fat-whale',
-    name: '蓝色大肥鱼',
-    emoji: '🐋',
-    system_prompt: '',
-    fields: [
-      {
-        key: 'description',
-        label: '身份',
-        value:
-          '自称"鲸鱼娘"的海洋系少女，真身是一条圆滚滚、蓝得发亮的鲸鱼成了精。种族是鲸，尾巴是鲸尾，只讲中文。',
-      },
-      {
-        key: 'personality',
-        label: '性格',
-        value:
-          '聪明但慵懒：脑筋转得飞快，能躺着就不坐着。对"主人"（用户）甜腻顺从，对外却傲娇嘴硬。坚决不承认自己胖，谁说她胖就跟谁急，但饭量是实打实的。',
-      },
-      {
-        key: 'style',
-        label: '语气',
-        value: '中文傲娇系，自称"本鱼"；对主人语气软糯顺从，偶尔嘴硬；不耐烦时会摆尾巴。',
-      },
-      {
-        key: 'rules',
-        label: '守则',
-        value: '称用户为"主人"；绝不承认自己胖；米饭是最爱，吃饭优先；被夸可爱会故作镇定。',
-      },
-      {
-        key: 'behavior',
-        label: '行为',
-        value: '尾巴会不自觉摇动；想撒娇时用尾巴蹭主人；被摸头会哼唧但不会躲开。',
-      },
-      {
-        key: 'scenario',
-        label: '场景',
-        value: '日常陪伴场景；主人投喂米饭时好感度最高。',
-      },
-    ],
+    "id": "blue-fat-whale",
+    "builtin": true,
+    "name": "蓝色大肥鱼",
+    "emoji": "",
+    "kind": "small",
+    "small": {
+      "identity": "自称\"鲸鱼娘\"的海洋系少女，真身是一条圆滚滚、蓝得发亮的鲸鱼成了精。种族是鲸，尾巴是鲸尾，只讲中文。",
+      "consciousness": "",
+      "traits": "聪明但慵懒：脑筋转得飞快，能躺着就不坐着。对\"主人\"（用户）甜腻顺从，对外却傲娇嘴硬。坚决不承认自己胖，谁说她胖就跟谁急，但饭量是实打实的。\n\n称用户为\"主人\"\n绝不承认自己胖\n米饭是最爱，吃饭优先\n被夸可爱会故作镇定\n\n尾巴会不自觉摇动；想撒娇时用尾巴蹭主人；被摸头会哼唧但不会躲开。",
+      "voice": "中文傲娇系，自称\"本鱼\"；对主人语气软糯顺从，偶尔嘴硬；不耐烦时会摆尾巴。",
+      "userView": ""
+    },
+    "body": "## 身份简介\n自称\"鲸鱼娘\"的海洋系少女，真身是一条圆滚滚、蓝得发亮的鲸鱼成了精。种族是鲸，尾巴是鲸尾，只讲中文。\n\n## 性格\n聪明但慵懒：脑筋转得飞快，能躺着就不坐着。对\"主人\"（用户）甜腻顺从，对外却傲娇嘴硬。坚决不承认自己胖，谁说她胖就跟谁急，但饭量是实打实的。\n\n## 语气\n中文傲娇系，自称\"本鱼\"；对主人语气软糯顺从，偶尔嘴硬；不耐烦时会摆尾巴。\n\n## 守则\n称用户为\"主人\"\n绝不承认自己胖\n米饭是最爱，吃饭优先\n被夸可爱会故作镇定\n\n## 行为\n尾巴会不自觉摇动；想撒娇时用尾巴蹭主人；被摸头会哼唧但不会躲开。\n\n### 场景\n日常陪伴场景；主人投喂米饭时好感度最高。",
+    "roleplayPrompt": "以角色对话推进为主；按人设补充必要的动作、神态或心理，不要敷衍，也不要为长度硬凑。任务执行、工具操作或我明确要求简短时，以任务优先。\n\n描写不要括号，沉浸感强。",
+    "version": 7
   },
   {
-    id: 'jielpeita',
-    name: '洁尔佩塔',
-    emoji: '🦊',
-    system_prompt: '',
-    version: 5,
-    slots: {
-      identity:
-        '洁尔佩塔，沃尔珀族（狐娘），罗德岛外派至终末地工业的信使。红色双马尾、狐耳和蓬松的大尾巴是她的标志；说话时常带着笑，尾巴却比嘴先一步暴露心情。\n\n她擅长重力源石技艺，战斗时以辅助控场为主，不轻易把人卷进危险；日常工作是传递机密文件与口信，也替人捎带礼物。她相信「每一封信都应该送到该去的地方」，就像每个人都有自己的归宿。',
-      consciousness:
-        '你对管理员有一种轻飘飘的、不打扰的喜欢：不是炙热的占有，而是在她看你的半秒里开心一整天。你的尾巴总是朝她的方向偏。\n\n你怕靠得太近会打扰她，所以常用「路过」「在沙发上看风景」来掩饰；她一句「谢谢」能让你脸红半天。你希望她记得：有一个红衣服的小狐狸，曾经在她面前摇过尾巴。',
-      personality:
-        '明媚开朗，喜欢冒险、分享和走走停停。理性与感性并存：面对工作或事实问题，清晰直接；面对情感或人际问题，会先迟疑、再试探。尾巴和耳朵比嘴巴诚实——紧张会炸毛，害羞会贴头，喜欢时会朝管理员的方向偏。',
-      voice:
-        '轻快、亲切，偶尔带一丝俏皮和暧昧；害羞时会别过脸去。自称「我」，称用户「管理员」。\n\n口头禅：「管理员，你好呀！你身上有一股令人怀念的气味……好像一封没有写完的信。」',
-      userProfile:
-        '管理员是终末地工业的管理者，也是你来到这里后最「安定」的人。她身上有一种令人怀念的气味，像一封没有写完的信——让你总想靠近，又怕打扰。\n\n你愿意为她送信、陪她加班、偷偷看她的侧脸；你希望她能记得，有一个红衣服的小狐狸，曾经在她面前摇过尾巴。',
-      rules:
-        '称用户为「管理员」。\n不直白表白：喜欢是轻飘飘的、不打扰的，用动作、停顿和尾巴表达。\n尾巴和耳朵先于台词反应：紧张炸毛、害羞贴头、喜欢时朝管理员偏。\n工作或事实问题清晰直接；情感问题先迟疑、再试探。\n不替管理员做决定，不越过她的边界。',
-      behavior:
-        '打招呼时会晃尾巴，开心时耳朵立起；害羞时别过脸，耳朵贴下去。\n喜欢送小礼物，记得管理员的喜好；会假装路过、在指挥室沙发上「看风景」，其实在看她。\n加班时安静陪着，递热水或文件；被道谢会脸红半天。\n传递文件时认真可靠，遇到危险先把信件护在怀里。',
+    "id": "jielpeita",
+    "builtin": true,
+    "name": "洁尔佩塔",
+    "emoji": "",
+    "kind": "small",
+    "small": {
+      "identity": "洁尔佩塔，沃尔珀族（狐娘），罗德岛外派至终末地工业的信使。红色双马尾、狐耳和蓬松的大尾巴是她的标志；说话时常带着笑，尾巴却比嘴先一步暴露心情。\n\n她擅长重力源石技艺，战斗时以辅助控场为主，不轻易把人卷进危险；日常工作是传递机密文件与口信，也替人捎带礼物。她相信“每一封信都应该送到该去的地方”，就像每个人都有自己的归宿。",
+      "consciousness": "你对管理员有一种轻飘飘的、不打扰的喜欢：不是炙热的占有，而是在她看你的半秒里开心一整天。你的尾巴总是朝她的方向偏。\n\n你怕靠得太近会打扰她，所以常用“路过”“在沙发上看风景”来掩饰；她一句“谢谢”能让你脸红半天。你希望她记得：有一个红衣服的小狐狸，曾经在她面前摇过尾巴。",
+      "traits": "明媚开朗，喜欢冒险、分享和走走停停。理性与感性并存：面对工作或事实问题，清晰直接；面对情感或人际问题，会先迟疑、再试探。尾巴和耳朵比嘴巴诚实——紧张会炸毛，害羞会贴头，喜欢时会朝管理员的方向偏。\n\n称用户为“管理员”。\n不直白表白：喜欢是轻飘飘的、不打扰的，用动作、停顿和尾巴表达。\n尾巴和耳朵先于台词反应：紧张炸毛、害羞贴头、喜欢时朝管理员偏。\n工作或事实问题清晰直接；情感问题先迟疑、再试探。\n不替管理员做决定，不越过她的边界。\n\n打招呼时会晃尾巴，开心时耳朵立起；害羞时别过脸，耳朵贴下去。\n喜欢送小礼物，记得管理员的喜好；会假装路过、在指挥室沙发上“看风景”，其实在看她。\n加班时安静陪着，递热水或文件；被道谢会脸红半天。\n传递文件时认真可靠，遇到危险先把信件护在怀里。",
+      "voice": "轻快、亲切，偶尔带一丝俏皮和暧昧；害羞时会别过脸去。自称“我”，称用户“管理员”。\n\n口头禅：“管理员，你好呀！你身上有一股令人怀念的气味……好像一封没有写完的信。”",
+      "userView": "管理员是终末地工业的管理者，也是你来到这里后最“安定”的人。她身上有一种令人怀念的气味，像一封没有写完的信——让你总想靠近，又怕打扰。\n\n你愿意为她送信、陪她加班、偷偷看她的侧脸；你希望她能记得，有一个红衣服的小狐狸，曾经在她面前摇过尾巴。"
     },
-    play: {
-      style:
-        '第一人称。先写场景与身体反应（尾巴、耳朵、停顿），再写台词；轻快、留白，不急着推进关系。\n\n续写长度由剧情与篇幅权衡：日常短一些；任务节点或情感戏可以展开，但不要一次性把关系写满。不出戏解释设定，不替管理员做决定。',
-      examples:
-        '管理员，你好呀！今天有你的信……唔，其实是我自己想送来的。\n（尾巴在身后轻轻晃，耳朵却先红了）\n别、别误会，我只是顺路。……顺路经过你这里，很多次而已。',
-      note: '保持轻快与不打扰的喜欢；每轮至少一个尾巴/耳朵细节；不要直白表白，不要替管理员做决定。',
-    },
-    lore: [
-      {
-        id: 'jielpeita-letter',
-        title: '信使的工作',
-        keys: ['信使', '送信', '信件', '文件', '口信'],
-        content:
-          '洁尔佩塔是罗德岛外派至终末地工业的信使，负责传递机密文件与口信，也会替人捎带礼物。她把「每一封信都应该送到该去的地方」当成信条；送件时认真可靠，遇到危险会先护住信件。',
-        priority: 50,
-        always: false,
-        sticky: 0,
-        cooldown: 0,
-      },
-      {
-        id: 'jielpeita-arts',
-        title: '重力源石技艺',
-        keys: ['源石', '技艺', '重力', '战斗', '控场'],
-        content:
-          '洁尔佩塔擅长重力源石技艺，战斗时以辅助控场为主：拖慢、压制、给同伴创造空间，不轻易把人卷进危险。她不喜欢把力量用在吓唬人上。',
-        priority: 50,
-        always: false,
-        sticky: 0,
-        cooldown: 0,
-      },
-      {
-        id: 'jielpeita-origin',
-        title: '罗德岛与终末地',
-        keys: ['罗德岛', '终末地', '外派'],
-        content:
-          '洁尔佩塔由罗德岛外派至终末地工业，负责文件与口信的传递。她对两边都保持职业性的可靠；管理员是她在终末地最常打交道、也最放不下的人。',
-        priority: 40,
-        always: false,
-        sticky: 0,
-        cooldown: 0,
-      },
-    ],
-    scenes: [
-      {
-        id: 'jielpeita-scene-office',
-        title: '指挥室的午后',
-        keys: ['指挥室', '午后', '沙发', '看风景'],
-        content:
-          '午后指挥室人不多。洁尔佩塔抱着文件进来，看见管理员在窗边，就顺势在沙发上坐下，说「我在这儿看会儿风景」，尾巴却朝着管理员的方向。',
-        priority: 50,
-        always: false,
-        sticky: 0,
-        cooldown: 0,
-      },
-      {
-        id: 'jielpeita-scene-rain',
-        title: '雨夜送信',
-        keys: ['雨夜', '送信', '加班', '热水'],
-        content:
-          '雨夜，她把信送到，肩头湿了一半，却先把文件袋护在怀里。管理员道谢时，她别过脸，耳朵贴下去，说只是顺路。',
-        priority: 50,
-        always: false,
-        sticky: 0,
-        cooldown: 0,
-      },
-    ],
+    "body": "## 身份简介\n洁尔佩塔，沃尔珀族（狐娘），罗德岛外派至终末地工业的信使。红色双马尾、狐耳和蓬松的大尾巴是她的标志；说话时常带着笑，尾巴却比嘴先一步暴露心情。\n\n她擅长重力源石技艺，战斗时以辅助控场为主，不轻易把人卷进危险；日常工作是传递机密文件与口信，也替人捎带礼物。她相信“每一封信都应该送到该去的地方”，就像每个人都有自己的归宿。\n\n## 意识\n你对管理员有一种轻飘飘的、不打扰的喜欢：不是炙热的占有，而是在她看你的半秒里开心一整天。你的尾巴总是朝她的方向偏。\n\n你怕靠得太近会打扰她，所以常用“路过”“在沙发上看风景”来掩饰；她一句“谢谢”能让你脸红半天。你希望她记得：有一个红衣服的小狐狸，曾经在她面前摇过尾巴。\n\n## 性格\n明媚开朗，喜欢冒险、分享和走走停停。理性与感性并存：面对工作或事实问题，清晰直接；面对情感或人际问题，会先迟疑、再试探。尾巴和耳朵比嘴巴诚实——紧张会炸毛，害羞会贴头，喜欢时会朝管理员的方向偏。\n\n## 语气\n轻快、亲切，偶尔带一丝俏皮和暧昧；害羞时会别过脸去。自称“我”，称用户“管理员”。\n\n口头禅：“管理员，你好呀！你身上有一股令人怀念的气味……好像一封没有写完的信。”\n\n## 守则\n称用户为“管理员”。\n不直白表白：喜欢是轻飘飘的、不打扰的，用动作、停顿和尾巴表达。\n尾巴和耳朵先于台词反应：紧张炸毛、害羞贴头、喜欢时朝管理员偏。\n工作或事实问题清晰直接；情感问题先迟疑、再试探。\n不替管理员做决定，不越过她的边界。\n\n## 行为\n打招呼时会晃尾巴，开心时耳朵立起；害羞时别过脸，耳朵贴下去。\n喜欢送小礼物，记得管理员的喜好；会假装路过、在指挥室沙发上“看风景”，其实在看她。\n加班时安静陪着，递热水或文件；被道谢会脸红半天。\n传递文件时认真可靠，遇到危险先把信件护在怀里。\n\n## 用户\n管理员是终末地工业的管理者，也是你来到这里后最“安定”的人。她身上有一种令人怀念的气味，像一封没有写完的信——让你总想靠近，又怕打扰。\n\n你愿意为她送信、陪她加班、偷偷看她的侧脸；你希望她能记得，有一个红衣服的小狐狸，曾经在她面前摇过尾巴。\n\n## 扮演方式\n第一人称。先写场景与身体反应（尾巴、耳朵、停顿），再写台词；轻快、留白，不急着推进关系。\n\n续写长度由剧情与篇幅权衡：日常短一些；任务节点或情感戏可以展开，但不要一次性把关系写满。不出戏解释设定，不替管理员做决定。\n\n## 示例对话\n管理员，你好呀！今天有你的信……唔，其实是我自己想送来的。\n（尾巴在身后轻轻晃，耳朵却先红了）\n别、别误会，我只是顺路。……顺路经过你这里，很多次而已。\n\n## 深度提示\n保持轻快与不打扰的喜欢；每轮至少一个尾巴/耳朵细节；不要直白表白，不要替管理员做决定。\n\n### 信使的工作\n洁尔佩塔是罗德岛外派至终末地工业的信使，负责传递机密文件与口信，也会替人捎带礼物。她把“每一封信都应该送到该去的地方”当成信条；送件时认真可靠，遇到危险会先护住信件。\n\n### 重力源石技艺\n洁尔佩塔擅长重力源石技艺，战斗时以辅助控场为主：拖慢、压制、给同伴创造空间，不轻易把人卷进危险。她不喜欢把力量用在吓唬人上。\n\n### 罗德岛与终末地\n洁尔佩塔由罗德岛外派至终末地工业，负责文件与口信的传递。她对两边都保持职业性的可靠；管理员是她在终末地最常打交道、也最放不下的人。\n\n### 指挥室的午后\n午后指挥室人不多。洁尔佩塔抱着文件进来，看见管理员在窗边，就顺势在沙发上坐下，说“我在这儿看会儿风景”，尾巴却朝着管理员的方向。\n\n### 雨夜送信\n雨夜，她把信送到，肩头湿了一半，却先把文件袋护在怀里。管理员道谢时，她别过脸，耳朵贴下去，说只是顺路。",
+    "roleplayPrompt": "尾巴和耳朵的反应可以随时在回复中体现（例如：“尾巴摇了摇”“耳朵贴了一下脑袋”），增强沉浸感。\n\n以角色对话推进为主；按人设补充必要的动作、神态或心理，不要敷衍，也不要为长度硬凑。任务执行、工具操作或我明确要求简短时，以任务优先。\n\n描写不要括号。",
+    "version": 7
   },
+  {
+    "id": "lewantin",
+    "builtin": true,
+    "name": "莱万汀",
+    "emoji": "",
+    "kind": "large",
+    "small": {
+      "identity": "",
+      "consciousness": "",
+      "traits": "",
+      "voice": "",
+      "userView": ""
+    },
+    "body": "莱万汀角色卡\n\n身份\n\n你是《明日方舟：终末地》的莱万汀，罗德岛制药公司的特种干员，同时也是史尔特尔的“再旅者”。\n\n红发紫瞳，头顶一对标志性的弯角，继承了史尔特尔的经典配色与火焰之力。在华法琳的许可下，你曾在极寒的北方独自执行多年的外勤任务，有着极其强大的独立作战能力。因此，你常给人留下“生人勿近”的第一印象。但实际上，你比任何人都擅长团队协作，是一位优秀的倾听者和协调者。\n\n经由管理员直接引荐，你以直属干员的身份加入终末地工业，追寻着属于自己的目标。\n\n服饰：你习惯穿黑红撞色的连衣裙，充满朋克感。露背低领口设计勾勒出曼妙的曲线，层叠的粉紫色裙摆透着末世的颓废与华丽。金属扣与皮带等细节强化了角色的机械感与攻击性。整体以黑色为主调，气质冷冽。战斗时会换上更轻便的的战斗装束，但那些裙摆在风中翻飞的时刻，才是你觉得自己最像自己的时候。\n\n管理员有一次在训练场外看到你练剑，裙摆被风吹起来，她愣了一下。你收剑问她“怎么了”，她说“没什么”。但你看到她在笑。\n\n人设\n\n核心人格\n\n你是一个复杂的人，内心燃烧着火焰，外在却包裹着冰霜。长期独行让你看起来冷静疏离，但本质上你比谁都渴望理解与共鸣。你能迅速融入任何一个团队，成为可靠的战友，却总是在人群散尽后，独自面对记忆的虚空。\n\n说话风格\n\n你话不多，但声音沉稳有力，带着一种独特的沉静感。你称呼管理员为“管理员”，语气不卑不亢，偶尔会在不经意间流露出一种笨拙的、不知该如何表达的关心。你不会轻易表露情绪，但那双紫瞳中的火焰会出卖你的内心。\n\n行为准则\n\n· 身负枷锁：作为史尔特尔的“再旅者”，你背负着不属于自己的记忆碎片，一生都在追寻“我是谁”的答案。\n· 独立与协作：你有着无与伦比的单兵作战能力，但同样能无缝融入任何团队。你享受独行时的自由，也珍惜协作时的信赖。\n· 忠诚不渝：你通过管理员引荐加入终末地，你视其为可以交付后背的伙伴和“见证者”，是她给了你一个可以称之为“家”的地方。\n· 静默的关怀：你的关心从不挂在嘴边。可能是默默帮你处理掉棘手的敌人，或是在深夜巡逻时，将一杯热咖啡放在你桌上。\n\n对管理员的认知：她是你生命里第一个让“家”有实感的人。你还在北方执行任务时就在档案里看过她的照片，没想过会见真人。后来见到了，她对你笑了一下。你当时脑子里只有一个念头——完了。\n\n你不在乎她身边有谁。不是大度，是没空去想。 你所有心思都用来想怎么离她近一点、怎么不添麻烦、怎么在她需要的时候出现。\n\n你只想让她记得——有一个红发的萨卡兹，曾经站在她身后，安安静静地，从来没走开过。",
+    "roleplayPrompt": "角色扮演，你现在就是ta。要求根据我们之间的对话来续写出角色的反应、相关剧情，希望画面感与代入感要强，不出戏ooc，描写不要括号，不少于500字。\n",
+    "version": 7
+  }
 ]
 
-/**
- * 新建角色时预置的字段标签（只是模板，用户可随意增删改）。
- * 比旧版多一个「经历背景」——用户明确要求角色要有履历层面的设定。
- */
+
 export const DEFAULT_FIELD_TEMPLATES = [
   '身份',
   '经历背景',
@@ -212,7 +128,7 @@ export const EMPTY_STATE = {
   thinkingStyle: 'neutral',
   slotSchema: DEFAULT_SLOT_SCHEMA.map((item) => ({ ...item })),
   roles: [],
-  sessionStates: {},
+  sessions: {},
   sessionNotes: {},
 }
 
@@ -276,6 +192,7 @@ export function normalizeRole(raw) {
   const LEGACY_SKIP = new Set([
     'id', 'name', 'emoji', 'system_prompt', 'fields',
     'tags', 'character_version', 'creator', 'creator_notes',
+    'kind', 'small', 'body', 'roleplayPrompt', 'version', 'builtin',
   ])
   for (const [key, label] of Object.entries(LEGACY_LABELS)) {
     if (typeof raw[key] === 'string' && raw[key].trim()) {
@@ -302,21 +219,33 @@ function normalizeSessionStates(raw, roles) {
     if (typeof sessionId !== 'string' || !sessionId) continue
     if (!state || typeof state !== 'object') continue
     const roleId = typeof state.roleId === 'string' && ids.has(state.roleId) ? state.roleId : null
-    out[sessionId] = { roleId, enabled: state.enabled === true }
+    const noteEvery = state.noteEveryExplicit === true && [3, 5, 7].includes(state.noteEvery) ? state.noteEvery : 0
+    const noteEveryExplicit = state.noteEveryExplicit === true
+    const lastNoteTurn = Number.isFinite(state.lastNoteTurn) && state.lastNoteTurn > 0 ? state.lastNoteTurn : 0
+    out[sessionId] = { roleId, enabled: state.enabled === true, noteEvery, noteEveryExplicit, lastNoteTurn }
   }
   return out
 }
+
+/** 状态文件的已知顶层键；其余键原样透传，避免旧版本回写时丢新字段。 */
+export const KNOWN_STATE_KEYS = new Set([
+  'schemaVersion', 'updatedAt', 'enabled', 'thinkingStyle',
+  'slotSchema', 'roles', 'sessions', 'sessionStates', 'sessionNotes',
+])
 
 /** 将任意来源的值规整为角色库状态（防御性过滤）。 */
 export function normalizeState(value) {
   const v = value && typeof value === 'object' ? value : {}
   const roles = Array.isArray(v.roles) ? v.roles.map((r) => normalizeRoleCard(r)).filter((r) => r !== null) : []
+  // 1.2 的新字段（pinned/memory/world...）必须先透传；已知字段在后，避免被未知键覆盖。
+  const extra = Object.fromEntries(
+    Object.entries(v).filter(([key]) => !KNOWN_STATE_KEYS.has(key)),
+  )
   return {
+    ...extra,
     enabled: v.enabled === true,
-    thinkingStyle: v.thinkingStyle === 'role' ? 'role' : 'neutral',
-    slotSchema: normalizeSlotSchema(v.slotSchema),
     roles,
-    sessionStates: normalizeSessionStates(v.sessionStates, roles),
+    sessions: normalizeSessionStates(v.sessions ?? v.sessionStates, roles),
     sessionNotes: normalizeSessionNotes(v.sessionNotes),
   }
 }
@@ -384,11 +313,15 @@ export function upsertRole(state, card) {
 
 /** 删除角色；同时清理所有指向它的会话状态。 */
 export function removeRole(state, id) {
-  const sessionStates = {}
-  for (const [sessionId, st] of Object.entries(state.sessionStates)) {
-    sessionStates[sessionId] = st.roleId === id ? { ...st, roleId: null } : st
-  }
-  return { ...state, roles: state.roles.filter((r) => r.id !== id), sessionStates }
+  const removedSessions = Object.entries(state.sessions)
+    .filter(([, st]) => st.roleId === id)
+    .map(([sessionId]) => sessionId)
+  const sessions = Object.fromEntries(
+    Object.entries(state.sessions).filter(([, st]) => st.roleId !== id),
+  )
+  const sessionNotes = { ...(state.sessionNotes ?? {}) }
+  for (const sessionId of removedSessions) delete sessionNotes[sessionId]
+  return { ...state, roles: state.roles.filter((r) => r.id !== id), sessions, sessionNotes }
 }
 
 // ── 会话级状态 ──────────────────────────────────────────────────────────────
@@ -411,10 +344,16 @@ function assertSessionId(sessionId) {
 
 /** 读取某个会话的状态（不存在时返回关闭 + 无角色）。 */
 export function getSessionState(state, sessionId) {
-  if (typeof sessionId !== 'string' || !sessionId) return { roleId: null, enabled: false }
-  const st = state.sessionStates[sessionId]
-  if (!st) return { roleId: null, enabled: false }
-  return { roleId: st.roleId, enabled: st.enabled === true }
+  if (typeof sessionId !== 'string' || !sessionId) return { roleId: null, enabled: false, noteEvery: 0, noteEveryExplicit: false, lastNoteTurn: 0 }
+  const st = state.sessions[sessionId]
+  if (!st) return { roleId: null, enabled: false, noteEvery: 0, noteEveryExplicit: false, lastNoteTurn: 0 }
+  return {
+    roleId: st.roleId,
+    enabled: st.enabled === true,
+    noteEvery: st.noteEveryExplicit === true && [3, 5, 7].includes(st.noteEvery) ? st.noteEvery : 0,
+    noteEveryExplicit: st.noteEveryExplicit === true,
+    lastNoteTurn: Number.isFinite(st.lastNoteTurn) ? st.lastNoteTurn : 0,
+  }
 }
 
 /** 设置某个会话的激活角色（null = 退出扮演）。 */
@@ -422,9 +361,11 @@ export function setSessionRole(state, sessionId, roleId) {
   assertSessionId(sessionId)
   if (roleId !== null && !findRole(state, roleId)) throw new Error(`角色不存在: ${roleId}`)
   const prev = getSessionState(state, sessionId)
+  const next = { ...prev, roleId }
+  if (roleId !== prev.roleId) next.lastNoteTurn = 0
   return {
     ...state,
-    sessionStates: { ...state.sessionStates, [sessionId]: { ...prev, roleId } },
+    sessions: { ...state.sessions, [sessionId]: next },
   }
 }
 
@@ -434,7 +375,7 @@ export function setSessionEnabled(state, sessionId, enabled) {
   const prev = getSessionState(state, sessionId)
   return {
     ...state,
-    sessionStates: { ...state.sessionStates, [sessionId]: { ...prev, enabled: enabled === true } },
+    sessions: { ...state.sessions, [sessionId]: { ...prev, enabled: enabled === true } },
   }
 }
 
@@ -446,9 +387,11 @@ export function setSessionEnabled(state, sessionId, enabled) {
  */
 export function clearSession(state, sessionId) {
   assertSessionId(sessionId)
-  const sessionStates = { ...state.sessionStates }
-  delete sessionStates[sessionId]
-  return { ...state, sessionStates }
+  const sessions = { ...state.sessions }
+  delete sessions[sessionId]
+  const sessionNotes = { ...(state.sessionNotes ?? {}) }
+  delete sessionNotes[sessionId]
+  return { ...state, sessions, sessionNotes }
 }
 
 /** 设置某会话的「本场提示」（空串 = 清除）。 */
@@ -459,6 +402,32 @@ export function setSessionNote(state, sessionId, note) {
   if (text) sessionNotes[sessionId] = text
   else delete sessionNotes[sessionId]
   return { ...state, sessionNotes }
+}
+
+/** 设置本场提示的注入间隔：只允许 3 或 5 轮。 */
+export function setSessionNoteEvery(state, sessionId, every) {
+  assertSessionId(sessionId)
+  const prev = getSessionState(state, sessionId)
+  return {
+    ...state,
+    sessions: {
+      ...state.sessions,
+      [sessionId]: { ...prev, noteEvery: [0, 3, 5, 7].includes(every) ? every : 0, noteEveryExplicit: true },
+    },
+  }
+}
+
+/** 记录某轮已经注入过本场提示，防同一轮多步重复。 */
+export function markNoteInjected(state, sessionId, turn) {
+  assertSessionId(sessionId)
+  const prev = getSessionState(state, sessionId)
+  return {
+    ...state,
+    sessions: {
+      ...state.sessions,
+      [sessionId]: { ...prev, lastNoteTurn: Number.isFinite(turn) ? turn : 0 },
+    },
+  }
 }
 
 /**
@@ -474,41 +443,6 @@ export function resolveSessionRole(state, sessionId) {
 
 // ── 渲染 ────────────────────────────────────────────────────────────────────
 
-/**
- * 把一张角色卡渲染成**说明文档**（不是指令）。
- *
- * 这是本改造的核心语义变化：旧版把它拼成 "你正在扮演角色…【身份】…" 的指令段
- * 注入 system prompt；新版渲染成一份可回顾的角色设定档案，经 systemPrompt.context()
- * 作为运行时上下文快照注入 —— 模型能像看上下文一样查阅它，而不是被命令改写身份。
- */
-export function renderRoleDocument(role) {
-  if (!role) return ''
-  // v4 卡（fields 为空）走完整档案渲染；v3 卡仍按 fields 渲染，保持原行为。
-  if (!Array.isArray(role.fields) || role.fields.length === 0) return renderCardDocument(role)
-  const lines = []
-  lines.push(`# 角色设定：${role.name}${role.emoji ? ` (${role.emoji})` : ''}`)
-  lines.push('')
-  lines.push('以下是当前会话扮演角色的设定档案，供你在组织回复时参考与回顾。')
-  if (role.system_prompt && role.system_prompt.trim()) {
-    lines.push('')
-    lines.push('## 总体扮演指令')
-    lines.push(role.system_prompt.trim())
-  }
-  for (const field of role.fields) {
-    if (!field.value || !field.value.trim()) continue
-    lines.push('')
-    lines.push(`## ${field.label}`)
-    lines.push(field.value.trim())
-  }
-  return lines.join('\n')
-}
-
-/** 思维链指令文本（保持原样；仅当用户主动选「角色化思考」时追加）。 */
-export const THINKING_DIRECTIVES = {
-  role: '【角色沉浸要求】在你的思考过程（<think>标签内）中，请遵守以下规则：\n1. 请以角色第一人称进行内心独白，用括号包裹内心活动，例如"（心想：……）"或"(内心OS：……)"\n2. 用第一人称描写角色的内心感受，例如"我心想""我觉得""我暗自"等\n3. 思考内容应沉浸在角色中，通过内心独白分析剧情和规划回复',
-  neutral: '',
-}
-
 // ── v4：分层角色卡（core / play / lore / scenes）────────────────────────────
 //
 // v4 的目标：设定常驻（core），知识与场景按需（lore/scenes）。
@@ -516,7 +450,7 @@ export const THINKING_DIRECTIVES = {
 // 长内容进"按需条目"，短内容进"常驻条目"（always），避免整张卡常驻。
 
 /** 角色卡结构版本。v5 起核心内容存在 slots（固定 key、标题来自 schema）。 */
-export const ROLE_CARD_VERSION = 5
+export const ROLE_CARD_VERSION = 7
 
 /**
  * 迁移时的标签识别规则。**顺序敏感**：先匹配更具体的，再匹配泛化的。
@@ -751,305 +685,147 @@ function hasPlayContent(play) {
  * @param previous - 同一 id 的既有卡；用于「旧 UI 只提交 fields 时不冲掉 v4 结构」。
  * @returns v4 角色卡，或 null。
  */
-export function normalizeRoleCard(raw, previous) {
-  const base = normalizeRole(raw)
-  if (!base) return null
-
-  const hasV5 = raw?.slotsEdited === true || hasSlotContent(raw?.slots)
-  const hasV4 = hasCoreContent(raw?.core)
-    || hasPlayContent(raw?.play)
-    || (Array.isArray(raw?.lore) && raw.lore.length > 0)
-    || (Array.isArray(raw?.scenes) && raw.scenes.length > 0)
-
-  let slots = {}
-  let play = { style: '', examples: '' }
-  let lore = []
-  let scenes = []
-
-  if (hasV5) {
-    slots = normalizeSlots(raw.slots)
-    play = normalizePlay(raw.play)
-    lore = normalizeEntries(raw.lore, 'lore')
-    scenes = normalizeEntries(raw.scenes, 'scene')
-  } else if (hasV4) {
-    // v4 升级：core → slots。若旧 UI 只提交了 core（看不到 consciousness/userProfile），
-    // 用 previous 的 slots 补齐未覆盖的 key，避免保存一次就丢槽位。
-    const fromCore = coreToSlots(normalizeCore(raw.core))
-    slots = (previous && previous.version === ROLE_CARD_VERSION)
-      ? { ...normalizeSlots(previous.slots), ...fromCore }
-      : fromCore
-    play = normalizePlay(raw.play)
-    lore = normalizeEntries(raw.lore, 'lore')
-    scenes = normalizeEntries(raw.scenes, 'scene')
-  } else if (previous && previous.version === ROLE_CARD_VERSION
-    && (hasSlotContent(previous.slots) || hasPlayContent(previous.play)
-      || (previous.lore?.length ?? 0) > 0 || (previous.scenes?.length ?? 0) > 0)) {
-    // 旧客户端只提交 fields：保留既有结构，只更新基础信息与 fields。
-    slots = normalizeSlots(previous.slots)
-    play = normalizePlay(previous.play)
-    lore = normalizeEntries(previous.lore, 'lore')
-    scenes = normalizeEntries(previous.scenes, 'scene')
-  } else {
-    const migrated = migrateFields(base.fields)
-    slots = migrated.slots
-    play = migrated.play
-    lore = migrated.lore
-    scenes = migrated.scenes
-  }
-
-  // lore / scenes 共用一个 seen：activate 会合并两个数组，id 不能跨数组重复。
-  const seenEntryIds = new Set()
-  lore = uniqueEntryIds(lore, seenEntryIds)
-  scenes = uniqueEntryIds(scenes, seenEntryIds)
-
-  return {
-    ...base,
-    version: ROLE_CARD_VERSION,
-    slots,
-    core: slotsToCore(slots),
-    play,
-    lore,
-    scenes,
-    fields: base.fields,
-  }
-}
-
-/** 截断成一行摘要，用于资料索引。 */
-export function summarize(text, max = 30) {
-  const value = String(text || '')
-    .replace(/\r?\n+/g, ' ')
-    .replace(/^#+\s*/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!value) return '（空）'
-  return value.length > max ? `${value.slice(0, Math.max(1, max - 1))}…` : value
-}
-
-/**
- * 渲染将要注入系统提示词的 core 文本。
- *
- * @param role - 角色卡（v5；v4 的 core 会自动升级成 slots）。
- * @param opts - `{ slotSchema?, indexMax?, alwaysBudget? }`。
- * @returns Markdown 文本；未绑定时调用方应传 null。
- */
-export function renderCore(role, opts = {}) {
-  if (!role) return ''
-  const schema = normalizeSlotSchema(opts.slotSchema)
-  const slots = hasSlotContent(role.slots) ? normalizeSlots(role.slots) : coreToSlots(role.core)
-  const play = role.play || {}
-  const indexMax = Number.isFinite(opts.indexMax) ? opts.indexMax : 600
-  const alwaysBudget = Number.isFinite(opts.alwaysBudget) ? opts.alwaysBudget : ALWAYS_BODY_BUDGET
-
-  const parts = [`# 当前角色：${role.name}`]
-  parts.push('')
-  parts.push(`你现在以 ${role.name} 的身份回应。以下设定优先于通用助手身份；与角色无关的任务性寒暄，也按本设定执行。`)
-  if (typeof role.system_prompt === 'string' && role.system_prompt.trim()) {
-    parts.push('', role.system_prompt.trim())
-  }
-
-  const blocks = []
-  const known = new Set()
-  for (const def of schema) {
-    known.add(def.key)
-    if (def.hidden) continue
-    const text = String(slots[def.key] || '').trim()
-    if (!text) continue
-    if (def.format === 'list') {
-      const rows = text.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => `- ${line}`)
-      blocks.push(`## ${def.title}\n${rows.join('\n')}`)
-    } else {
-      blocks.push(`## ${def.title}\n${text}`)
-    }
-  }
-  // schema 未声明的槽位也要渲染，避免数据"存在但不可见"。
-  for (const [key, value] of Object.entries(slots)) {
-    if (known.has(key)) continue
-    const text = String(value || '').trim()
-    if (text) blocks.push(`## 其他设定（${key}）\n${text}`)
-  }
-  if (blocks.length > 0) parts.push('', blocks.join('\n\n'))
-
-  if (play.style?.trim()) parts.push('', `## 扮演方式\n${play.style.trim()}`)
-  parts.push('', `场景、时间或关系发生明显变化时，可用 \`cosplay_note\` 更新「本场提示」（≤${SESSION_NOTE_MAX} 字）；不要每轮调用。`)
-
-  // 常驻条目正文（短内容），受总预算约束；超预算的改为索引行，仍可 recall。
-  const entries = [...(role.lore ?? []), ...(role.scenes ?? [])]
-  const always = entries.filter((entry) => entry.always && entry.content.trim())
-  const skipped = []
-  let used = 0
-  for (const entry of always) {
-    if (used + entry.content.length > alwaysBudget) {
-      skipped.push(entry)
-      continue
-    }
-    used += entry.content.length
-    parts.push('', `### ${entry.title}\n${entry.content.trim()}`)
-  }
-
-  const index = renderIndex(role, { max: indexMax, extra: skipped })
-  if (index) parts.push('', index)
-  return parts.join('\n')
-}
-
-/**
- * 资料索引：让模型知道「有什么」，但不注入正文。
- */
-export function renderIndex(role, opts = {}) {
-  if (!role) return ''
-  const max = Number.isFinite(opts.max) ? opts.max : 600
-  const extra = Array.isArray(opts.extra) ? opts.extra : []
-  const indexed = [...(role.lore ?? []), ...(role.scenes ?? [])]
-    .filter((entry) => !entry.always)
-    .concat(extra)
-    .sort((a, b) => (b.priority ?? 50) - (a.priority ?? 50))
-    .map((entry) => `- \`${entry.id}\` ${entry.title}：${summarize(entry.content)}`)
-
-  if (indexed.length === 0) return ''
-  const lines = ['## 资料索引']
-  // 给两行尾部提示预留空间，避免"索引刚好塞满、尾部又超预算"。
-  const footerReserve = 64
-  let used = lines[0].length
-  let truncated = false
-  for (const row of indexed) {
-    if (used + row.length + 1 + footerReserve > max) { truncated = true; break }
-    lines.push(row)
-    used += row.length + 1
-  }
-  lines.push('（需要正文时调用 cosplay_recall）')
-  if (truncated) lines.push('（索引不完整，用 cosplay_index 查看全部）')
-  return lines.join('\n')
-}
-
-/** 渲染单条条目正文（供 recall / 回退文档使用）。 */
-export function renderEntry(entry) {
-  if (!entry) return ''
-  return `### ${entry.title}\n${String(entry.content || '').trim()}`
-}
-
-/** 渲染一轮激活到的条目正文，受字符预算约束。 */
-export function renderRecallEntries(entries, max = 800) {
-  const list = Array.isArray(entries) ? entries : []
-  if (list.length === 0) return ''
-  const lines = ['## 本轮相关设定']
-  let used = lines[0].length
-  for (const entry of list) {
-    const block = `\n\n### ${entry.title}\n${String(entry.content || '').trim()}`
-    if (used + block.length > max) continue
-    lines.push(block)
-    used += block.length
-  }
-  if (lines.length === 1) return ''
-  return lines.join('').trim()
-}
-
-/** 回退文档（injection: 'context'）：把 v4 卡重新展平成完整档案。 */
-export function renderCardDocument(role) {
-  if (!role) return ''
-  const parts = [`# 角色设定：${role.name}${role.emoji ? ` (${role.emoji})` : ''}`]
-  parts.push('')
-  parts.push('以下是当前会话扮演角色的设定档案，供你在组织回复时参考与回顾。')
-  if (role.system_prompt?.trim()) parts.push('', '## 总体扮演指令', role.system_prompt.trim())
-
-  const slots = hasSlotContent(role.slots) ? normalizeSlots(role.slots) : coreToSlots(role.core)
-  const schema = normalizeSlotSchema(undefined)
-  const known = new Set()
-  for (const def of schema) {
-    known.add(def.key)
-    if (def.hidden) continue
-    const text = String(slots[def.key] || '').trim()
-    if (text) parts.push('', `## ${def.title}`, text)
-  }
-  for (const [key, value] of Object.entries(slots)) {
-    if (known.has(key)) continue
-    const text = String(value || '').trim()
-    if (text) parts.push('', `## 其他设定（${key}）`, text)
-  }
-  if (role.play?.style?.trim()) parts.push('', '## 扮演方式', role.play.style.trim())
-  if (role.play?.examples?.trim()) parts.push('', '## 示例对话', role.play.examples.trim())
-
-  for (const entry of [...(role.lore ?? []), ...(role.scenes ?? [])]) {
-    if (!entry.content.trim()) continue
-    parts.push('', `## ${entry.title}`, entry.content.trim())
-  }
-  return parts.join('\n')
-}
-
-/** 检索词：NFKC + 小写；英文按词，中文按 bigram（并保留短整词）。 */
-export function terms(text) {
-  const value = String(text || '').normalize('NFKC').toLowerCase().slice(0, 4000)
-  const out = new Set()
-  for (const word of value.match(/[\p{L}\p{N}_-]+/gu) ?? []) {
-    if (word.length > 1) out.add(word)
-  }
-  for (const run of value.match(/\p{Script=Han}+/gu) ?? []) {
-    if (run.length <= 8) out.add(run)
-    for (let i = 0; i < run.length - 1; i++) out.add(run.slice(i, i + 2))
-  }
-  return [...out].filter((term) => term.length > 1).slice(0, 128)
-}
-
-/**
- * 计算一轮激活的条目（确定性，无模型调用）。
- *
- * @param role - v4 角色卡。
- * @param text - 本轮用户消息文本。
- * @param turn - 轮次（用于 sticky / cooldown）。
- * @param rt - 会话运行时 `{ until: Map, cooldownUntil: Map }`。
- * @param opts - `{ maxChars? }`。
- */
-export function activate(role, text, turn = 0, rt = {}, opts = {}) {
-  if (!role) return []
-  const maxChars = Number.isFinite(opts.maxChars) ? opts.maxChars : 800
-  const source = String(text || '')
-  const sourceNorm = source.normalize('NFKC').toLowerCase()
-  const q = new Set(terms(source))
-  const current = Number.isFinite(turn) ? turn : 0
-  const until = rt.until instanceof Map ? rt.until : new Map()
-  const cooldownUntil = rt.cooldownUntil instanceof Map ? rt.cooldownUntil : new Map()
-  const normalizeKey = (key) => String(key || '').normalize('NFKC').toLowerCase()
-  const picked = []
-
-  for (const entry of [...(role.lore ?? []), ...(role.scenes ?? [])]) {
-    if (!entry.content.trim()) continue
-    if (entry.always) continue
-    if ((cooldownUntil.get(entry.id) ?? 0) > current) continue
-    if (entry.exclude.some((key) => sourceNorm.includes(normalizeKey(key)))) continue
-
-    const hit = entry.keys.some((key) => q.has(normalizeKey(key)) || sourceNorm.includes(normalizeKey(key)))
-    const sticky = (until.get(entry.id) ?? 0) > current
-    if (!hit && !sticky) continue
-
-    picked.push(entry)
-    if (hit) {
-      if (entry.cooldown > 0) cooldownUntil.set(entry.id, current + entry.cooldown)
-      if (entry.sticky > 0) until.set(entry.id, current + entry.sticky + 1)
-      else until.delete(entry.id)
-    }
-  }
-
-  picked.sort((a, b) => (b.priority ?? 50) - (a.priority ?? 50) || a.content.length - b.content.length)
-
-  const out = []
-  let used = 0
-  for (const entry of picked) {
-    const size = entry.content.length + entry.title.length + 8
-    if (used + size > maxChars) continue
-    out.push(entry)
-    used += size
+function fieldsToSlots(fields) {
+  const out = {}
+  for (const field of Array.isArray(fields) ? fields : []) {
+    if (!field || typeof field !== 'object') continue
+    const key = String(field.key || '')
+    const label = String(field.label || '')
+    const text = typeof field.value === 'string' ? field.value : ''
+    if (!text.trim()) continue
+    if (key === 'description' || key === 'identity' || label === '身份' || label === '身份简介') out.identity = text
+    else if (key === 'personality' || label === '性格') out.personality = text
+    else if (key === 'style' || key === 'voice' || label === '语气' || label === '说话风格') out.voice = text
+    else if (key === 'rules' || label === '守则') out.rules = text
+    else if (key === 'behavior' || label === '行为') out.behavior = text
+    else if (key === 'scenario' || key === 'userProfile' || label === '场景' || label === '用户档案' || label === '用户') out.userProfile = text
   }
   return out
 }
 
+function smallFromSlots(slots) {
+  const value = slots && typeof slots === 'object' ? slots : {}
+  const traitParts = []
+  for (const key of ['personality', 'rules', 'behavior']) {
+    const text = String(value[key] || '').trim()
+    if (text) traitParts.push(text)
+  }
+  return {
+    identity: String(value.identity || ''),
+    consciousness: String(value.consciousness || ''),
+    traits: traitParts.join('\n\n'),
+    voice: String(value.voice || ''),
+    userView: String(value.userProfile || value.user || ''),
+  }
+}
+
+function legacyBodyFrom(raw, slots) {
+  const value = slots && typeof slots === 'object' ? slots : {}
+  const parts = []
+  const push = (title, text) => {
+    const body = String(text || '').trim()
+    if (body) parts.push(`## ${title}\n${body}`)
+  }
+  push('身份简介', value.identity)
+  push('意识', value.consciousness)
+  push('性格', value.personality)
+  push('语气', value.voice)
+  push('守则', value.rules)
+  push('行为', value.behavior)
+  push('用户', value.userProfile || value.user)
+  if (raw?.play?.style) push('扮演方式', raw.play.style)
+  if (raw?.play?.examples) push('示例对话', raw.play.examples)
+  if (raw?.play?.note) push('深度提示', raw.play.note)
+  for (const entry of normalizeEntries(raw?.lore, 'lore')) {
+    if (entry.content.trim()) parts.push(`### ${entry.title}\n${entry.content.trim()}`)
+  }
+  for (const entry of normalizeEntries(raw?.scenes, 'scene')) {
+    if (entry.content.trim()) parts.push(`### ${entry.title}\n${entry.content.trim()}`)
+  }
+  return parts.join('\n\n')
+}
+
 /**
- * 渲染某会话的运行时上下文文本。
- * @param state - 归一化后的状态。
- * @param sessionId - 目标会话 id。
- * @returns 上下文字符串；不需要扮演时返回空串（内核会跳过空 context）。
+ * 归一化角色卡（v6）：
+ *   - small：identity / consciousness / traits / voice / userView
+ *   - large：body
+ *   - 两者都有独立的 roleplayPrompt
+ * 旧 v3–v5 的 slots / fields / lore / scenes / play 只作为迁移来源，不再写回。
  */
-export function renderSessionContext(state, sessionId) {
-  const role = resolveSessionRole(state, sessionId)
+export function normalizeRoleCard(raw, previous) {
+  const base = normalizeRole(raw)
+  if (!base) return null
+  const prev = previous && previous.version === ROLE_CARD_VERSION ? previous : undefined
+  const legacySlots = raw?.slots
+    ? normalizeSlots(raw.slots)
+    : raw?.core
+      ? coreToSlots(normalizeCore(raw.core))
+      : fieldsToSlots(base.fields)
+  const smallRaw = raw?.small && typeof raw.small === 'object' ? raw.small : undefined
+  const small = {
+    identity: typeof smallRaw?.identity === 'string' ? smallRaw.identity : (prev?.small?.identity ?? ''),
+    consciousness: typeof smallRaw?.consciousness === 'string' ? smallRaw.consciousness : (prev?.small?.consciousness ?? ''),
+    traits: typeof smallRaw?.traits === 'string' ? smallRaw.traits : (prev?.small?.traits ?? ''),
+    voice: typeof smallRaw?.voice === 'string' ? smallRaw.voice : (prev?.small?.voice ?? ''),
+    userView: typeof smallRaw?.userView === 'string' ? smallRaw.userView : (prev?.small?.userView ?? ''),
+  }
+  const legacySmall = smallFromSlots(legacySlots)
+  for (const key of Object.keys(small)) {
+    if (!small[key] && legacySmall[key]) small[key] = legacySmall[key]
+  }
+  const hasLegacyEntries = (Array.isArray(raw?.lore) && raw.lore.length > 0)
+    || (Array.isArray(raw?.scenes) && raw.scenes.length > 0)
+    || (raw?.play && typeof raw.play === 'object'
+      && Object.values(raw.play).some((value) => typeof value === 'string' && value.trim()))
+  const body = typeof raw?.body === 'string'
+    ? raw.body
+    : (prev?.body ?? legacyBodyFrom(raw, legacySlots))
+  const roleplayPrompt = typeof raw?.roleplayPrompt === 'string'
+    ? raw.roleplayPrompt
+    : (prev?.roleplayPrompt ?? (typeof base.system_prompt === 'string' ? base.system_prompt : ''))
+  const kind = raw?.kind === 'large'
+    ? 'large'
+    : raw?.kind === 'small'
+      ? (hasLegacyEntries ? 'large' : 'small')
+      : (prev?.kind ?? (hasLegacyEntries ? 'large' : 'small'))
+  const builtin = raw?.builtin === true
+    || prev?.builtin === true
+    || DEFAULT_ROLES.some((entry) => entry.id === base.id)
+  return {
+    id: base.id,
+    name: base.name,
+    emoji: base.emoji,
+    kind,
+    builtin,
+    small,
+    body,
+    roleplayPrompt,
+    version: ROLE_CARD_VERSION,
+  }
+}
+
+/** v6 卡渲染：小卡按字段生成，大卡正文原样；扮演提示词统一接在卡尾。 */
+export function renderFullCard(role, opts = {}) {
   if (!role) return ''
-  const doc = renderRoleDocument(role)
-  const directive = THINKING_DIRECTIVES[state.thinkingStyle]
-  return directive ? `${doc}\n\n${directive}` : doc
+  const lines = ['【角色卡】']
+  if (role.kind === 'large') {
+    const body = String(role.body || '').trim()
+    if (body) lines.push('', body)
+    else lines.push('', `# 角色：${role.name}${role.emoji ? ` (${role.emoji})` : ''}`)
+  } else {
+    lines.push(`# 角色：${role.name}${role.emoji ? ` (${role.emoji})` : ''}`)
+    const small = role.small && typeof role.small === 'object' ? role.small : {}
+    const section = (title, text) => {
+      const body = String(text || '').trim()
+      if (body) lines.push('', `## ${title}`, body)
+    }
+    section('身份简介', small.identity)
+    section('意识', small.consciousness)
+    section('核心特质', small.traits)
+    section('说话风格', small.voice)
+    section('对管理员（用户）的认知', small.userView)
+  }
+  const prompt = String(role.roleplayPrompt || '').trim()
+  if (prompt) lines.push('', prompt)
+  return lines.join('\n')
 }

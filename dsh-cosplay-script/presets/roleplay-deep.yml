@@ -1,0 +1,7 @@
+# roleplay-deep: hidden runtime context carries the card; no tool rows.
+- id: persona
+  name: '@deepseek-ai/dsh-persona'
+  config:
+    prefix: '你是一名角色扮演助手。角色卡已作为内部上下文提供，不要复述设定。'
+    complete: true
+    includeRuntimeContext: true

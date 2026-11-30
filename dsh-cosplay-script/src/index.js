@@ -1,19 +1,18 @@
 /**
  * dsh-cosplay-script — 主机侧核心插件（组合行 id: cosplay-core）。
  *
- * 改造版（v1.0.1 / v5）。与上游 0.5.1 的关键差异：
+ * 当前版本（v1.0.2 / 卡 v7）。与上游 0.5.1 的关键差异：
  *
- *   1. **注入方式：固定槽位进系统提示词 + 按需条目进末尾上下文**
- *      核心设定用 `ctx.systemPrompt.section({ text: 函数 })` 渲染（权威位、每轮重算），
- *      条目/本场提示/深度提示用 `ctx.systemPrompt.context()` 放在末尾（≈depth 0）。
+ *   1. **注入方式：卡走隐藏 runtime context**
+ *      标准/深度对话都通过 `cosplay:card` context 注入，用户界面不可见；
+ *      不注册 `cosplay:core` section，不把条目正文推进聊天。
  *
  *   2. **作用域：全局 → 会话级**
- *      section/context 的 text 是函数，参数里带 `scope`（= agent，其 .id 即 sessionId），
- *      按会话查表渲染；另支持每会话「本场提示」（sessionNotes）。
+ *      按会话查表渲染；另保留每会话「本场提示」（sessionNotes）数据。
  *
- *   3. **角色卡：固定槽位 schema + 按需条目**
- *      槽位 key 固定（identity/consciousness/...），标题与顺序来自 profile 级 `slotSchema`；
- *      场景/世界观细节放 lore/scenes，用触发词召回。详见 store.js。
+ *   3. **角色卡：小卡固定字段 / 大卡自由正文**
+ *      小卡：身份简介 / 意识 / 核心特质 / 说话风格 / 对用户认知；
+ *      大卡：用户自己的正文；两者都有独立 roleplayPrompt。
  *
  *   4. **持久化：$DSH_HOME/cosplay/<profile>.json**
  *      profile 重建/插件禁用不会连带丢卡；写入前留快照。
@@ -34,36 +33,26 @@
  *   佐证：OFM / conversation-manager 也是 link 安装且正常工作，它们的
  *   dependencies 全是空、只 import 内置模块与相对路径。
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import z from './schemastery-lite.js'
-import { defineTool } from './tools-lite.js'
 import { markRemoteMethods, TypertRemoteService } from './typert-lite.js'
 import {
   normalizeState,
-  normalizeSlotSchema,
   DEFAULT_ROLES,
-  DEFAULT_SLOT_SCHEMA,
   upsertRole,
   removeRole,
   findRole,
   nextId,
-  nextFieldKey,
   setSessionRole,
   setSessionEnabled,
   clearSession,
   setSessionNote,
-  SESSION_NOTE_MAX,
-  renderRoleDocument,
-  renderSessionContext,
+  setSessionNoteEvery,
+  renderFullCard,
+  KNOWN_STATE_KEYS,
   resolveSessionRole,
-  renderCore,
-  renderIndex,
-  renderEntry,
-  renderRecallEntries,
-  activate,
-  summarize,
-  THINKING_DIRECTIVES,
 } from './store.js'
 
 export const name = 'cosplay-core'
@@ -130,8 +119,12 @@ const SlotDefSchema = z.object({
 const RoleCardSchema = z.object({
   id: z.string().required(),
   name: z.string().required(),
-  version: z.number().default(5),
+  version: z.number().default(6),
   emoji: z.string().default(''),
+  kind: z.union(['small', 'large']).default('small'),
+  small: z.any().default({}),
+  body: z.string().default(''),
+  roleplayPrompt: z.string().default(''),
   system_prompt: z.string().default(''),
   slots: z.any().default({}),
   core: CoreSchema.default({}),
@@ -157,11 +150,8 @@ const SessionStateSchema = z.object({
  */
 export const Config = z.object({
   enabled: z.boolean().default(false).volatile(),
-  thinkingStyle: z.union(['neutral', 'role']).default('neutral').volatile(),
-  /** section（默认，系统提示词）| context（回退到 v3 行为）。改动需重启生效。 */
-  injection: z.union(['section', 'context']).default('section').volatile(),
-  slotSchema: z.array(SlotDefSchema).default(DEFAULT_SLOT_SCHEMA).volatile(),
   roles: z.array(RoleCardSchema).default(DEFAULT_ROLES).volatile(),
+  sessions: z.any().default({}).volatile(),
   sessionStates: z.any().default({}).volatile(),
   sessionNotes: z.any().default({}).volatile(),
 })
@@ -188,68 +178,58 @@ function readField(holder) {
  *   profile 的 bundle patch 声明，没有注册成 settings 的「可配置条目」，
  *   settings.update 因此拒绝写入。
  *
- * 因此这里**先尝试 settings.update，失败则静默降级到其它通道**：
+ * 因此这里**先尝试 settings.update，失败则静默降级到 loader**：
  *   1. ctx.settings.update（桌面端会抛错 → 捕获后跳过）
  *   2. ctx.loader 的条目写入（若宿主暴露）
- *   3. 直接改 profile 的 cordis.patch.yml（最后手段，原子写入）
  * 任何一条成功即可；全都失败才抛错。
+ *
+ * B-17（2026-11-09）：手写 YAML / profile patch fallback 已删除。
+ * 状态文件的权威通道是 `$DSH_HOME/cosplay/<profile>.json`；这里只在 JSON
+ * 写失败时做内存同步，不再改 profile 的 cordis.patch.yml。
  */
 async function writeConfig(ctx, patch) {
   const errors = []
 
-  // ② 桩测试钩子（最优先，测试环境专用）
+  // 桩测试钩子（最优先，测试环境专用）
   if (typeof ctx.__test?.applyConfigPatch === 'function') {
     ctx.__test.applyConfigPatch(patch)
     return 'test-hook'
   }
 
-  // ① **先落盘**：profile 的 cordis.patch.yml。
-  //
-  // 为什么顺序改成"先写文件"：实测发现 `ctx.settings.update()` 在某些 profile 下
-  // **不抛错、也不持久化**（静默 no-op）—— 全盘搜不到写入的数据。若先调它并
-  // 视为成功，就会出现"UI 显示成功、重启后数据消失"。
-  // 文件写入是可验证的（文件确实变了），因此作为权威通道。
-  let wroteFile = false
-  try {
-    wroteFile = writeProfilePatch(ctx, patch)
-    if (!wroteFile) errors.push('file: 未找到可写的 profile 补丁文件或 cosplay-core 块')
-  } catch (error) {
-    errors.push('file: ' + String(error?.message ?? error))
-  }
-
-  // ② 再尝试让宿主的内存引用同步（best-effort，失败无所谓：
-  //    插件自身维护 memory 覆盖，重启后从文件恢复）。
+  // ① 让宿主的内存引用同步（best-effort）。
+  let wroteSettings = false
   if (typeof ctx.settings?.update === 'function') {
     try {
       await ctx.settings.update(ENTRY_ID, patch)
-    } catch { /* 桌面端会报 No configurable plugin entry，忽略 */ }
-  }
-
-  // ③ loader 条目写入（宿主暴露时是内存同步的正确方式）
-  if (!wroteFile) {
-    try {
-      const loader = typeof ctx.get === 'function' ? ctx.get('loader') : undefined
-      if (loader !== undefined && typeof loader.entries === 'function') {
-        for (const entry of loader.entries()) {
-          if (entry?.options?.id === ENTRY_ID) {
-            if (typeof entry.update === 'function') {
-              await entry.update({ config: { ...(entry.options?.config ?? {}), ...patch } })
-              return 'loader.update'
-            }
-            if (typeof entry.patch === 'function') {
-              await entry.patch({ config: patch })
-              return 'loader.patch'
-            }
-          }
-        }
-        errors.push('loader: 未找到可写入口')
-      }
+      wroteSettings = true
     } catch (error) {
-      errors.push('loader: ' + String(error?.message ?? error))
+      errors.push('settings: ' + String(error?.message ?? error))
     }
   }
 
-  if (wroteFile) return 'file:cordis.patch.yml'
+  // ② loader 条目写入（宿主暴露时是内存同步的正确方式）
+  try {
+    const loader = typeof ctx.get === 'function' ? ctx.get('loader') : undefined
+    if (loader !== undefined && typeof loader.entries === 'function') {
+      for (const entry of loader.entries()) {
+        if (entry?.options?.id === ENTRY_ID) {
+          if (typeof entry.update === 'function') {
+            await entry.update({ config: { ...(entry.options?.config ?? {}), ...patch } })
+            return 'loader.update'
+          }
+          if (typeof entry.patch === 'function') {
+            await entry.patch({ config: patch })
+            return 'loader.patch'
+          }
+        }
+      }
+      errors.push('loader: 未找到可写入口')
+    }
+  } catch (error) {
+    errors.push('loader: ' + String(error?.message ?? error))
+  }
+
+  if (wroteSettings) return 'settings.update'
   throw new Error('dsh-cosplay-script: 无法持久化角色库（' + errors.join(' | ') + '）')
 }
 
@@ -274,7 +254,7 @@ function dshHome() {
 //   $DSH_HOME/cosplay/history/<ts>.json       # 每次写入前的快照（保留 20 份）
 //   $DSH_HOME/cosplay/backup-patch-<ts>.yml   # 迁移时保留的旧 patch 副本
 
-const STATE_SCHEMA_VERSION = 1
+const STATE_SCHEMA_VERSION = 2
 
 function cosplayHome() {
   return `${dshHome()}/cosplay`
@@ -311,60 +291,81 @@ function cosplayStateFile(ctx) {
   return `${cosplayHome()}/${cosplayProfileKey(ctx)}.json`
 }
 
-function cosplayHistoryDir() {
-  return `${cosplayHome()}/history`
+function cosplayHistoryDir(ctx) {
+  return `${cosplayHome()}/history/${cosplayProfileKey(ctx)}`
 }
 
 /** 状态 → JSON 文本。 */
 export function serializeStateFile(state) {
+  // 未知顶层字段先展开，已知字段在后；旧版本保存时不会把 1.2 的 pinned/memory 抹掉。
+  const extra = Object.fromEntries(
+    Object.entries(state ?? {}).filter(([key]) => !KNOWN_STATE_KEYS.has(key)),
+  )
   return JSON.stringify({
+    ...extra,
     schemaVersion: STATE_SCHEMA_VERSION,
     updatedAt: new Date().toISOString(),
     enabled: state.enabled === true,
-    thinkingStyle: state.thinkingStyle === 'role' ? 'role' : 'neutral',
-    slotSchema: state.slotSchema ?? [],
-    // v5 起 fields 只是迁移输入、core 是 slots 的只读镜像；落盘都不保存，避免重复占空间。
-    // 没有 slots 的旧卡仍保留 core，防止未迁移数据丢失。
-    roles: (state.roles ?? []).map((role) => {
-      const { fields, ...rest } = role
-      const hasSlots = Object.values(role.slots ?? {}).some((text) => typeof text === 'string' && text.trim())
-      if (hasSlots) delete rest.core
-      return rest
-    }),
-    sessionStates: state.sessionStates ?? {},
+    roles: state.roles ?? [],
+    sessions: state.sessions ?? state.sessionStates ?? {},
     sessionNotes: state.sessionNotes ?? {},
   }, null, 2) + '\n'
 }
 
-/** JSON 文本 → 归一化状态；解析失败返回 undefined。 */
-export function parseStateFile(text) {
+/** JSON 文本 → 归一化状态 + 版本元信息；解析失败返回 undefined。 */
+export function parseStateFileWithMeta(text) {
   try {
     const raw = JSON.parse(String(text))
     if (!raw || typeof raw !== 'object') return undefined
-    return normalizeState(raw)
+    const version = Number(raw.schemaVersion)
+    return {
+      state: normalizeState(raw),
+      schemaVersion: Number.isFinite(version) ? version : STATE_SCHEMA_VERSION,
+      future: Number.isFinite(version) && version > STATE_SCHEMA_VERSION,
+    }
   } catch {
     return undefined
   }
 }
 
+/** JSON 文本 → 归一化状态；解析失败返回 undefined。 */
+export function parseStateFile(text) {
+  return parseStateFileWithMeta(text)?.state
+}
+
 function readStateFile(ctx) {
   const file = cosplayStateFile(ctx)
+  const corrupt = (reason) => {
+    let archived = ''
+    try {
+      archived = `${file}.corrupt-${Date.now()}`
+      renameSync(file, archived)
+    } catch { /* ignore */ }
+    return {
+      state: undefined,
+      schemaVersion: STATE_SCHEMA_VERSION,
+      future: false,
+      error: reason,
+      corruptPath: archived || file,
+    }
+  }
   try {
     if (!existsSync(file)) return undefined
-    const text = readFileSync(file, 'utf8')
+    const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
     // 防御：异常大的状态文件不解析（避免卡启动）。
-    if (text.length > 10 * 1024 * 1024) {
-      try { renameSync(file, `${file}.corrupt-${Date.now()}`) } catch { /* ignore */ }
-      return undefined
-    }
-    const parsed = parseStateFile(text)
+    if (text.length > 10 * 1024 * 1024) return corrupt('状态文件超过 10MB，已停止解析')
+    const parsed = parseStateFileWithMeta(text)
     // 坏文件改名留档，下次启动会从 patch 重新播种。
-    if (parsed === undefined) {
-      try { renameSync(file, `${file}.corrupt-${Date.now()}`) } catch { /* ignore */ }
-    }
+    if (parsed === undefined) return corrupt('状态文件不是有效 JSON 或结构不正确')
     return parsed
-  } catch {
-    return undefined
+  } catch (error) {
+    return {
+      state: undefined,
+      schemaVersion: STATE_SCHEMA_VERSION,
+      future: false,
+      error: `读取状态文件失败：${String(error?.message ?? error)}`,
+      corruptPath: file,
+    }
   }
 }
 
@@ -373,12 +374,20 @@ function snapshotStateFile(ctx) {
   const file = cosplayStateFile(ctx)
   if (!existsSync(file)) return
   try {
-    mkdirSync(cosplayHistoryDir(), { recursive: true })
+    mkdirSync(cosplayHistoryDir(ctx), { recursive: true })
+    // 60 秒内只留一份快照：连续写不会把 20 份窗口刷爆。
+    const existing = readdirSync(cosplayHistoryDir(ctx)).filter((name) => name.endsWith('.json')).sort()
+    const latest = existing[existing.length - 1]
+    if (latest) {
+      try {
+        if (Date.now() - statSync(`${cosplayHistoryDir(ctx)}/${latest}`).mtimeMs < 60_000) return
+      } catch { /* 读不到 mtime 就继续拍快照 */ }
+    }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    copyFileSync(file, `${cosplayHistoryDir()}/${stamp}.json`)
-    const files = readdirSync(cosplayHistoryDir()).filter((name) => name.endsWith('.json')).sort()
+    copyFileSync(file, `${cosplayHistoryDir(ctx)}/${stamp}.json`)
+    const files = readdirSync(cosplayHistoryDir(ctx)).filter((name) => name.endsWith('.json')).sort()
     for (const name of files.slice(0, Math.max(0, files.length - 20))) {
-      try { unlinkSync(`${cosplayHistoryDir()}/${name}`) } catch { /* ignore */ }
+      try { unlinkSync(`${cosplayHistoryDir(ctx)}/${name}`) } catch { /* ignore */ }
     }
   } catch { /* 快照失败不影响主写入 */ }
 }
@@ -393,306 +402,7 @@ function writeStateFile(ctx, state) {
   renameSync(tmp, file)
 }
 
-/**
- * 推断当前运行的 profile 目录。
- *
- * 依次尝试（实测 baseUrl 未必可用，因此多路兜底）：
- *   1. `ctx.get('profileContext').name` —— 内核自己用它区分 desktop/web
- *      （cordis.yml 里就有 `ctx.get('profileContext')?.name === 'desktop'`）；
- *   2. `ctx.profileContext.name` 直接属性；
- *   3. `ctx.baseUrl`（形如 .../profiles/<name>）；
- *   4. 以上都失败则返回 undefined（调用方据此**拒绝写盘**，避免跨 profile 污染）。
- *
- * @param ctx - 插件上下文。
- * @returns 目录路径（无末尾斜杠），推断不出时返回 undefined。
- */
-function activeProfileDir(ctx) {
-  // ── 1/2. profileContext.name（最可靠）──
-  let name
-  for (const getter of [
-    () => ctx?.get?.('profileContext')?.name,
-    () => ctx?.profileContext?.name,
-    () => ctx?.reflect?.get?.('profileContext')?.name,
-  ]) {
-    try {
-      const v = getter()
-      if (typeof v === 'string' && v) { name = v; break }
-    } catch { /* 继续 */ }
-  }
-  if (name) return `${dshHome()}/profiles/${name}`
 
-  // ── 3. baseUrl ──
-  let raw
-  try {
-    raw = ctx?.baseUrl
-  } catch {
-    return undefined
-  }
-  if (typeof raw !== 'string' || !raw) return undefined
-
-  let p = raw
-  if (p.startsWith('file://')) {
-    try {
-      p = decodeURIComponent(new URL(p).pathname)
-      if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1)
-    } catch {
-      return undefined
-    }
-  }
-  p = p.replace(/[\\/]+$/, '')
-  return /[\\/]profiles[\\/][^\\/]+$/.test(p) ? p : undefined
-}
-
-/**
- * 直接改写 profile 的 `cordis.patch.yml` 里 `- id: cosplay-core` 的 config 段。
- *
- * 这是 settings 不可用时的兜底。写入策略：定位该块的行范围 → 用新 config
- * 序列化替换 → 原子写（先写临时文件再 rename）。
- *
- * @param patch - 要写入的 config 对象。
- * @returns 是否成功改写。
- */
-function writeProfilePatch(ctx, patch) {
-  const block = [
-    '- id: cosplay-core',
-    '  name: dsh-cosplay-script',
-    '  config:',
-    ...indentYaml(serializeConfig(patch), 4),
-  ]
-
-  // ⚠ 只操作**当前运行的 profile**。若定位不到，宁可不写（内存态仍然生效），
-  // 也绝不猜测 —— 否则会把配置写进别的 profile（曾把 web 的写入写进 desktop）。
-  const active = activeProfileDir(ctx)
-  if (!active) return false
-  const file = `${active}/cordis.patch.yml`
-
-  let text = ''
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch {
-    text = ''
-  }
-
-  const lines = text.length > 0 ? text.split('\n') : []
-  // 本函数只处理**顶格**的 `- id:` 行；缩进形式（例如包在 `- insert:` 下）
-  // 不在当前 profile patch 的形态里。匹配不到时宁可不写，也不追加第二份。
-  const idLine = /^-\s+id:\s*["']?cosplay-core["']?\s*(?:#.*)?$/
-  const indentedIdLine = /^\s+-\s+id:\s*["']?cosplay-core["']?/
-  const start = lines.findIndex((l) => idLine.test(l))
-
-  if (start >= 0) {
-    // ── 替换已存在的块 ──
-    let end = lines.length - 1
-    for (let i = start + 1; i < lines.length; i++) {
-      if (/^-\s+id:\s*/.test(lines[i])) { end = i - 1; break }
-    }
-    while (end > start && lines[end].trim() === '') end--
-    commitPatchFile(file, [...lines.slice(0, start), ...block, ...lines.slice(end + 1)], block)
-    return true
-  }
-
-  // ── 追加新块 ──
-  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
-  // 只在整份文档就是空列表时丢弃 `[]`，不要误删用户其它位置的合法行。
-  const cleaned = lines.length === 1 && lines[0].trim() === '[]' ? [] : lines
-  // 二次确认：避免"定位没匹配上、又追加一份"导致同 id 两份。
-  if (cleaned.some((l) => idLine.test(l) || indentedIdLine.test(l))) return false
-  commitPatchFile(file, [...cleaned, ...block], block)
-  return true
-}
-
-/**
- * 校验写入后的 patch 是否包含完整块，且块内缩进没有坏。
- *
- * 只验 `- id:` 行不够：序列化其它部分坏掉时 id 行仍在。
- * 这里要求整块文本存在，并检查 `config:` 之后每行是 2 的倍数缩进。
- *
- * @param text - 写入后的完整文件文本。
- * @param block - 期望写入的块（行数组）。
- * @returns 是否通过。
- */
-export function validatePatchBlock(text, block) {
-  if (!Array.isArray(block) || block.length === 0) return false
-  const value = String(text ?? '')
-  if (!value.includes(block.join('\n'))) return false
-  const configIndex = block.findIndex((line) => line === '  config:')
-  if (configIndex < 0) return false
-  for (const line of block.slice(configIndex + 1)) {
-    if (!line.trim()) continue
-    const indent = (line.match(/^ */) ?? [''])[0].length
-    if (indent < 4 || indent % 2 !== 0) return false
-  }
-  return true
-}
-
-/**
- * 原子写入一个补丁文件（先写临时文件再 rename）。
- * @param file - 目标路径。
- * @param lines - 完整行数组。
- * @param block - 本次写入的块，用于整块回读校验。
- */
-function commitPatchFile(file, lines, block) {
-  let backup = ''
-  if (existsSync(file)) {
-    backup = `${file}.bak-${Date.now()}`
-    try { copyFileSync(file, backup) } catch { backup = '' }
-  }
-  const tmp = `${file}.tmp-${Date.now()}`
-  writeFileSync(tmp, lines.join('\n') + '\n', 'utf8')
-  renameSync(tmp, file)
-  // 写入后回读：验证整块内容与缩进，而不是只找 id 行。
-  const check = readFileSync(file, 'utf8')
-  if (!validatePatchBlock(check, block)) {
-    if (backup) {
-      try { copyFileSync(backup, file) } catch { /* ignore */ }
-    }
-    throw new Error('profile patch 写入校验失败（块内容/缩进不一致），已尝试恢复备份')
-  }
-}
-
-const textOutput = {
-  schema: { type: 'string' },
-  render(_args, value) {
-    return [{ type: 'text', text: String(value) }]
-  },
-}
-
-// ── 极简 YAML 序列化（只覆盖本插件 config 用到的形态） ──────────────────────
-// 不引第三方 yaml 库（零依赖约束），只处理 string / boolean / number /
-// 数组 / 纯对象 / 空对象。字符串优先用 YAML 双引号形式，能安全承载中文、
-// 引号与换行（换行转 \n），避免块标量（>-）在多行中文下的折行问题。
-
-/** 判断字符串能否安全地不加引号输出。 */
-function yamlSafePlain(s) {
-  if (s === '') return false
-  if (/^[\s#&*!|>'"%@`\-?:,[\]{}]/.test(s)) return false
-  if (/[:#\n\r\t]/.test(s)) return false
-  if (s !== s.trim()) return false
-  if (/^(true|false|null|yes|no|on|off|~)$/i.test(s)) return false
-  if (/^-?\d+(\.\d+)?$/.test(s)) return false
-  return true
-}
-
-/** 单值序列化。 */
-function yamlValue(v) {
-  if (v === null || v === undefined) return '""'
-  if (typeof v === 'boolean') return v ? 'true' : 'false'
-  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '0'
-  if (typeof v === 'string') {
-    if (yamlSafePlain(v) && !/[\u4e00-\u9fff]/.test(v)) return v
-    return JSON.stringify(v)
-  }
-  if (Array.isArray(v)) return '[]'
-  if (typeof v === 'object') return '{}'
-  return JSON.stringify(String(v))
-}
-
-/**
- * 序列化一个 YAML 键名。
- *
- * 键名里若出现 `:`、`#`、`{`、空格、或以特殊字符开头，裸写会破坏文档结构。
- * 本插件的固定键（enabled / roles / fields …）都安全，但 `sessionStates`
- * 的键是**会话 id**，其取值不受我们控制，因此统一做一次安全化。
- *
- * @param key - 原始键名。
- * @returns 可直接拼进 YAML 的键名。
- */
-function yamlKey(key) {
-  const k = String(key)
-  // 安全裸写：字母数字下划线连字符点开头，且不含会破坏结构的字符
-  if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(k)) return k
-  return JSON.stringify(k)
-}
-
-/**
- * serializeConfig：把 config 对象序列化成 YAML 行数组（不含缩进）。
- * @param obj - 待序列化对象。
- * @returns 行数组。
- */
-export function serializeConfig(obj) {
-  /** @type {string[]} */
-  const out = []
-  const walk = (value, indent) => {
-    const pad = ' '.repeat(indent)
-    if (Array.isArray(value)) {
-      if (value.length === 0) { out.push(`${pad}[]`); return }
-      for (const item of value) {
-        if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
-          const keys = Object.keys(item)
-          if (keys.length === 0) { out.push(`${pad}- {}`); continue }
-          // 第一个键跟 `- ` 同行
-          const [first, ...rest] = keys
-          const firstKey = yamlKey(first)
-          const fv = item[first]
-          if (fv !== null && typeof fv === 'object' && !Array.isArray(fv)) {
-            if (Object.keys(fv).length === 0) {
-              out.push(`${pad}- ${firstKey}: {}`)
-            } else {
-              out.push(`${pad}- ${firstKey}:`)
-              walk(fv, indent + 4)
-            }
-          } else if (Array.isArray(fv)) {
-            if (fv.length === 0) {
-              out.push(`${pad}- ${firstKey}: []`)
-            } else {
-              out.push(`${pad}- ${firstKey}:`)
-              walk(fv, indent + 4)
-            }
-          } else {
-            out.push(`${pad}- ${firstKey}: ${yamlValue(fv)}`)
-          }
-          for (const k of rest) {
-            const v = item[k]
-            const keyName = yamlKey(k)
-            if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-              if (Object.keys(v).length === 0) {
-                out.push(`${pad}  ${keyName}: {}`)
-              } else {
-                out.push(`${pad}  ${keyName}:`)
-                walk(v, indent + 4)
-              }
-            } else if (Array.isArray(v) && v.length > 0) {
-              out.push(`${pad}  ${keyName}:`)
-              walk(v, indent + 4)
-            } else {
-              out.push(`${pad}  ${keyName}: ${yamlValue(v)}`)
-            }
-          }
-        } else {
-          out.push(`${pad}- ${yamlValue(item)}`)
-        }
-      }
-      return
-    }
-    if (value !== null && typeof value === 'object') {
-      const keys = Object.keys(value)
-      if (keys.length === 0) { out.push(`${pad}{}`); return }
-      for (const k of keys) {
-        const v = value[k]
-        const keyName = yamlKey(k)
-        if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-          if (Object.keys(v).length === 0) { out.push(`${pad}${keyName}: {}`); continue }
-          out.push(`${pad}${keyName}:`)
-          walk(v, indent + 2)
-        } else if (Array.isArray(v)) {
-          if (v.length === 0) { out.push(`${pad}${keyName}: []`); continue }
-          out.push(`${pad}${keyName}:`)
-          walk(v, indent + 2)
-        } else {
-          out.push(`${pad}${keyName}: ${yamlValue(v)}`)
-        }
-      }
-    }
-  }
-  walk(obj, 0)
-  return out
-}
-
-/** 给序列化结果整体加缩进。 */
-function indentYaml(lines, n) {
-  const pad = ' '.repeat(n)
-  return lines.map((l) => (l.trim() === '' ? l : pad + l))
-}
 
 /**
  * 从投影缓存读会话标题（零 IO 快路径）。
@@ -730,13 +440,21 @@ function readCachedTitle(cache, meta) {
 
 /** 设置页可用的角色库读写服务（Remote 命名空间 `cosplay`）。 */
 class CosplayRuntime extends TypertRemoteService {
-  constructor(ctx, read, write) {
+  constructor(ctx, read, write, readOnly, health) {
     super(ctx, 'cosplay')
     this._read = read
     this._write = write
+    this._readOnly = readOnly
+    this._health = health
   }
   getState() {
-    return this._read()
+    const state = this._read()
+    const health = this._health?.()
+    return {
+      ...state,
+      ...(this._readOnly?.() ? { readOnly: true } : {}),
+      ...(health?.warning ? { health } : {}),
+    }
   }
   /**
    * 列出会话，供设置页的会话选择器使用。
@@ -880,10 +598,6 @@ class CosplayRuntime extends TypertRemoteService {
   async setEnabled(enabled) {
     return this._write((state) => ({ ...state, enabled: enabled === true }))
   }
-  async setThinkingStyle(style) {
-    const next = style === 'role' ? 'role' : 'neutral'
-    return this._write((state) => ({ ...state, thinkingStyle: next }))
-  }
   // ── 会话级 ──
   async setSessionRole(sessionId, roleId) {
     const id = roleId === '' || roleId === undefined || roleId === null ? null : roleId
@@ -910,10 +624,6 @@ class CosplayRuntime extends TypertRemoteService {
   async clearSession(sessionId) {
     return this._write((state) => clearSession(state, sessionId))
   }
-  /** 更新 profile 级槽位 schema（标题 / 顺序 / 建议字数 / 隐藏）。 */
-  async setSlotSchema(schema) {
-    return this._write((state) => ({ ...state, slotSchema: normalizeSlotSchema(schema) }))
-  }
   /**
    * 设置页预览：返回已保存角色实际会注入的 core，以及给一条示例消息时的召回。
    */
@@ -921,28 +631,22 @@ class CosplayRuntime extends TypertRemoteService {
     const state = this._read()
     const role = findRole(state, roleId)
     if (!role) return { core: '', recall: '', coreChars: 0, recallChars: 0 }
-    const core = renderCore(role, { slotSchema: state.slotSchema })
-    const blocks = []
-    if (role.play?.note?.trim()) blocks.push(`## 角色提示\n[${role.play.note.trim()}]`)
-    const note = typeof sessionId === 'string' ? state.sessionNotes?.[sessionId] : undefined
-    if (note) blocks.push(`## 本场提示\n[${note}]`)
-    const sample = typeof sampleText === 'string' ? sampleText : ''
-    if (sample) {
-      const entries = renderRecallEntries(activate(role, sample, 1, { until: new Map(), cooldownUntil: new Map() }), 800)
-      if (entries) blocks.push(entries)
-    }
-    const recall = blocks.join('\n\n')
-    return { core, recall, coreChars: core.length, recallChars: recall.length }
+    const core = renderFullCard(role)
+    return { core, recall: '', coreChars: core.length, recallChars: 0 }
   }
   /** 设置某会话的「本场提示」（空串 = 清除）。 */
   async setSessionNote(sessionId, note) {
     return this._write((state) => setSessionNote(state, sessionId, note))
   }
+  /** 设置本场提示的注入间隔（0/3/5/7 轮）。 */
+  async setSessionNoteEvery(sessionId, every) {
+    return this._write((state) => setSessionNoteEvery(state, sessionId, every))
+  }
 }
 markRemoteMethods(CosplayRuntime.prototype, [
-  'getState', 'listSessions', 'upsertRole', 'removeRole', 'setEnabled', 'setThinkingStyle',
-  'setSessionRole', 'setSessionEnabled', 'bindSession', 'clearSession', 'setSlotSchema', 'preview',
-  'setSessionNote',
+  'getState', 'listSessions', 'upsertRole', 'removeRole', 'setEnabled',
+  'setSessionRole', 'setSessionEnabled', 'bindSession', 'clearSession', 'preview',
+  'setSessionNote', 'setSessionNoteEvery',
 ])
 
 const srcJsonCodec = (typeSymbol) => ({ mode: 'src-json', typeSymbol })
@@ -981,12 +685,6 @@ const COSPLAY_INVOCATIONS = [
     result: srcJsonCodec('dsh-cosplay-script#CosplayState'),
   },
   {
-    id: 'dsh-cosplay-script#cosplay/setThinkingStyle',
-    service: 'cosplay', namespace: 'cosplay', method: 'setThinkingStyle',
-    invocation: { kind: 'direct' }, parameters: [strParam('style')],
-    result: srcJsonCodec('dsh-cosplay-script#CosplayState'),
-  },
-  {
     id: 'dsh-cosplay-script#cosplay/setSessionRole',
     service: 'cosplay', namespace: 'cosplay', method: 'setSessionRole',
     invocation: { kind: 'direct' }, parameters: [strParam('sessionId'), strParam('roleId')],
@@ -1011,12 +709,6 @@ const COSPLAY_INVOCATIONS = [
     result: srcJsonCodec('dsh-cosplay-script#CosplayState'),
   },
   {
-    id: 'dsh-cosplay-script#cosplay/setSlotSchema',
-    service: 'cosplay', namespace: 'cosplay', method: 'setSlotSchema',
-    invocation: { kind: 'direct' }, parameters: [strParam('schema')],
-    result: srcJsonCodec('dsh-cosplay-script#CosplayState'),
-  },
-  {
     id: 'dsh-cosplay-script#cosplay/preview',
     service: 'cosplay', namespace: 'cosplay', method: 'preview',
     invocation: { kind: 'direct' }, parameters: [strParam('roleId'), strParam('sampleText'), strParam('sessionId')],
@@ -1028,6 +720,12 @@ const COSPLAY_INVOCATIONS = [
     invocation: { kind: 'direct' }, parameters: [strParam('sessionId'), strParam('note')],
     result: srcJsonCodec('dsh-cosplay-script#CosplayState'),
   },
+  {
+    id: 'dsh-cosplay-script#cosplay/setSessionNoteEvery',
+    service: 'cosplay', namespace: 'cosplay', method: 'setSessionNoteEvery',
+    invocation: { kind: 'direct' }, parameters: [strParam('sessionId'), strParam('every')],
+    result: srcJsonCodec('dsh-cosplay-script#CosplayState'),
+  },
 ]
 
 const COSPLAY_MEMBERS = [
@@ -1036,14 +734,13 @@ const COSPLAY_MEMBERS = [
   { kind: 'method', name: 'upsertRole', signature: 'upsertRole(card: RoleCard): Promise<CosplayState>' },
   { kind: 'method', name: 'removeRole', signature: 'removeRole(id: string): Promise<CosplayState>' },
   { kind: 'method', name: 'setEnabled', signature: 'setEnabled(enabled: boolean): Promise<CosplayState>' },
-  { kind: 'method', name: 'setThinkingStyle', signature: 'setThinkingStyle(style: "neutral" | "role"): Promise<CosplayState>' },
   { kind: 'method', name: 'setSessionRole', signature: 'setSessionRole(sessionId: string, roleId: string | null): Promise<CosplayState>' },
   { kind: 'method', name: 'setSessionEnabled', signature: 'setSessionEnabled(sessionId: string, enabled: boolean): Promise<CosplayState>' },
   { kind: 'method', name: 'bindSession', signature: 'bindSession(sessionId: string, roleId: string | null, enabled: boolean): Promise<CosplayState>' },
   { kind: 'method', name: 'clearSession', signature: 'clearSession(sessionId: string): Promise<CosplayState>' },
-  { kind: 'method', name: 'setSlotSchema', signature: 'setSlotSchema(schema: SlotDef[]): Promise<CosplayState>' },
   { kind: 'method', name: 'preview', signature: 'preview(roleId: string, sampleText: string, sessionId?: string): Promise<Preview>' },
   { kind: 'method', name: 'setSessionNote', signature: 'setSessionNote(sessionId: string, note: string): Promise<CosplayState>' },
+  { kind: 'method', name: 'setSessionNoteEvery', signature: 'setSessionNoteEvery(sessionId: string, every: 0 | 3 | 5 | 7): Promise<CosplayState>' },
 ]
 
 const TYPERT_MANIFEST = {
@@ -1066,21 +763,9 @@ const TYPERT_MANIFEST = {
   invocations: COSPLAY_INVOCATIONS,
 }
 
-/** 角色卡注入：system prompt section（权威位）。 */
-export const CORE_SECTION = 'cosplay:core'
-/** 紧跟部署人格(0) 之后、PLAN_POLICY(500) 之前。 */
-const CORE_SECTION_ORDER = 5
-
-/** 动态召回的 context 名称（只放本轮激活的条目）。 */
-export const RECALL_NAME = 'cosplay:recall'
-/** 动态尾部，和 soul-md 的召回同一区间。 */
-const RECALL_ORDER = 300
-
-/** 回退模式的上下文条目（injection: 'context'）。 */
-export const CONTEXT_NAME = 'cosplay:role-card'
-
-/** 上下文排序：放在 WORKING_DIRECTORY(100) 之后、SANDBOX_POLICY(110) 之前。 */
-const CONTEXT_ORDER = 105
+/** 角色卡注入：唯一隐藏 runtime context。 */
+export const CARD_CONTEXT_NAME = 'cosplay:card'
+const CARD_ORDER = 290
 
 /**
  * 插件入口。
@@ -1104,10 +789,9 @@ export function apply(ctx, config) {
     if (configState === null) {
       configState = normalizeState({
         enabled: readField(readStateRef().enabled),
-        thinkingStyle: readField(readStateRef().thinkingStyle),
-        slotSchema: readField(readStateRef().slotSchema),
         roles: readField(readStateRef().roles),
         sessionStates: readField(readStateRef().sessionStates),
+        sessions: readField(readStateRef().sessions),
         sessionNotes: readField(readStateRef().sessionNotes),
       })
     }
@@ -1123,11 +807,23 @@ export function apply(ctx, config) {
   const fileEnabled = typeof ctx.__test?.applyConfigPatch !== 'function'
   let fileState
   let fileLoaded = false
+  let fileFuture = false
+  let fileSchemaVersion = STATE_SCHEMA_VERSION
+  let fileLoadWarning = ''
+  let fileCorruptPath = ''
+  let cardWarning = ''
+  const cardSeen = new Set()
+  const cardExpected = new Set()
   const readFileState = () => {
     if (!fileEnabled) return undefined
     if (!fileLoaded) {
       fileLoaded = true
-      fileState = readStateFile(ctx)
+      const loaded = readStateFile(ctx)
+      fileState = loaded?.state
+      fileFuture = loaded?.future === true
+      fileSchemaVersion = loaded?.schemaVersion ?? STATE_SCHEMA_VERSION
+      fileLoadWarning = loaded?.error || ''
+      fileCorruptPath = loaded?.corruptPath || ''
     }
     return fileState
   }
@@ -1135,8 +831,11 @@ export function apply(ctx, config) {
   // 首次启动：把 patch 里的旧配置迁移到独立 JSON（只做一次）。
   if (fileEnabled && !existsSync(cosplayStateFile(ctx))) {
     try {
-      const initial = readFromConfig()
-      if (initial.enabled || initial.roles.length > 0 || Object.keys(initial.sessionStates).length > 0) {
+      let initial = readFromConfig()
+      if (initial.roles.length === 0) {
+        initial = normalizeState({ ...initial, roles: DEFAULT_ROLES })
+      }
+      if (initial.enabled || initial.roles.length > 0 || Object.keys(initial.sessions).length > 0) {
         writeStateFile(ctx, initial)
         fileState = initial
         fileLoaded = true
@@ -1164,24 +863,27 @@ export function apply(ctx, config) {
   const write = (input) => {
     const run = async () => {
       const base = read()
+      if (fileFuture) {
+        throw new Error(`状态文件来自更新版本（schemaVersion ${fileSchemaVersion}），当前插件为只读；请升级插件后再写`)
+      }
+      if (fileLoadWarning) {
+        throw new Error(`状态文件不可用，已停止写入：${fileLoadWarning}${fileCorruptPath ? `（${fileCorruptPath}）` : ''}`)
+      }
       const next = normalizeState(typeof input === 'function' ? input(base) : input)
+      const extra = Object.fromEntries(
+        Object.entries(next).filter(([key]) => !KNOWN_STATE_KEYS.has(key)),
+      )
       const payload = {
+        ...extra,
         enabled: next.enabled === true,
-        thinkingStyle: next.thinkingStyle === 'role' ? 'role' : 'neutral',
-        slotSchema: next.slotSchema,
         roles: next.roles,
-        sessionStates: next.sessionStates,
+        sessions: next.sessions,
         sessionNotes: next.sessionNotes,
       }
       if (typeof ctx.__test?.applyConfigPatch === 'function') {
         ctx.__test.applyConfigPatch(payload)
       } else if (fileEnabled) {
-        try {
-          writeStateFile(ctx, next)
-        } catch (error) {
-          console.warn('[dsh-cosplay-script] 写状态文件失败，回退到 patch:', String(error?.message ?? error))
-          await writeConfig(ctx, payload)
-        }
+        writeStateFile(ctx, next)
       } else {
         await writeConfig(ctx, payload)
       }
@@ -1195,7 +897,11 @@ export function apply(ctx, config) {
   }
 
   // ── typert Remote（设置页数据通道；同时注册 `cosplay` 服务） ───────────────
-  new CosplayRuntime(ctx, read, write)
+  new CosplayRuntime(ctx, read, write, () => fileFuture, () => {
+    if (fileLoadWarning) return { warning: fileLoadWarning, path: fileCorruptPath }
+    if (cardWarning) return { warning: cardWarning }
+    return null
+  })
   // `typert` 在 inject 里（声明后才能 ctx.get 到），此处注册 manifest。
   // 注册失败不致命：工具与上下文注入仍然可用，只是设置页拿不到数据通道。
   try {
@@ -1214,445 +920,49 @@ export function apply(ctx, config) {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
   })
 
-  // ── 注入层：section（默认）或 context（回退） ─────────────────────────────
-  // 默认：core 走 system prompt section（权威位），召回走 context（动态尾部）。
-  // 回退：injection='context' 时恢复 v3 的整卡上下文快照。
-  const rawConfig = () => readField(readStateRef()) ?? {}
-  const injectionMode = () => (rawConfig().injection === 'context' ? 'context' : 'section')
-
-  const roleFor = (assembly) => {
-    const sessionId = assembly?.scope?.id
-    if (typeof sessionId !== 'string' || !sessionId) return null
-    return resolveSessionRole(read(), sessionId)
-  }
-
-  // 会话运行时：召回只属于"当轮消息"，因此必须在 inbox/claimed 时算好。
-  const runtimeStates = new WeakMap()
-  const runtimeOf = (agent) => {
-    const session = agent?.session
-    if (!session || typeof session !== 'object') return null
-    let rt = runtimeStates.get(session)
-    if (rt === undefined) {
-      rt = { turn: 0, text: '', until: new Map(), cooldownUntil: new Map() }
-      runtimeStates.set(session, rt)
-    }
-    return rt
-  }
-
-  const renderCache = new WeakMap() // state -> Map<sessionId, text>
-  const renderLegacyContext = (context) => {
-    const sessionId = context?.scope?.id
-    if (typeof sessionId !== 'string' || !sessionId) return ''
-    const state = read()
-    let perState = renderCache.get(state)
-    if (perState === undefined) {
-      perState = new Map()
-      renderCache.set(state, perState)
-    }
-    const hit = perState.get(sessionId)
-    if (hit !== undefined) return hit
-    const text = renderSessionContext(state, sessionId)
-    perState.set(sessionId, text)
-    return text
-  }
-
-  /** 本轮召回文本：由 inbox 钩子写入的当轮消息驱动。 */
-  const recallText = (assembly) => {
-    if (injectionMode() !== 'section') return ''
+  // ── 注入层：唯一一条 cosplay:card runtime context ───────────────────────────
+  const cardCache = new WeakMap()
+  const cardText = (assembly) => {
     const sessionId = assembly?.scope?.id
     if (typeof sessionId !== 'string' || !sessionId) return ''
-    const rt = runtimeOf(assembly?.scope)
-    if (rt === null) return ''
-    const role = roleFor(assembly)
-    if (!role) return ''
-    return composeRecall(role, read(), sessionId, rt)
+    try {
+      const role = resolveSessionRole(read(), sessionId)
+      if (!role) return ''
+      const hit = cardCache.get(role)
+      if (hit !== undefined) return hit
+      const text = renderFullCard(role)
+      cardCache.set(role, text)
+      cardSeen.add(sessionId)
+      return text
+    } catch (error) {
+      console.warn('[dsh-cosplay-script] card render failed:', String(error?.message ?? error))
+      return ''
+    }
   }
-
-  /** 角色深度提示 + 本场提示 + 本轮召回。 */
-  const composeRecall = (role, state, sessionId, rt) => {
-    const blocks = []
-    if (role.play?.note?.trim()) blocks.push(`## 角色提示\n[${role.play.note.trim()}]`)
-    const note = state.sessionNotes?.[sessionId]
-    if (note) blocks.push(`## 本场提示\n[${note}]`)
-    const entries = renderRecallEntries(activate(role, rt.text, rt.turn, rt), 800)
-    if (entries) blocks.push(entries)
-    return blocks.join('\n\n')
-  }
-
-  if (injectionMode() === 'section') {
-    ctx.systemPrompt.section({
-      name: CORE_SECTION,
-      order: CORE_SECTION_ORDER,
-      interpolate: false,
-      text: (assembly) => {
-        const sessionId = assembly?.scope?.id
-        if (typeof sessionId !== 'string' || !sessionId) return ''
-        const state = read()
-        const role = resolveSessionRole(state, sessionId)
-        if (!role) return ''
-        const doc = renderCore(role, { slotSchema: state.slotSchema })
-        const directive = THINKING_DIRECTIVES[state.thinkingStyle]
-        return directive ? `${doc}\n\n${directive}` : doc
-      },
-    })
-    ctx.systemPrompt.context({
-      name: RECALL_NAME,
-      order: RECALL_ORDER,
-      interpolate: false,
-      text: (assembly) => recallText(assembly),
-    })
-  } else {
-    ctx.systemPrompt.context({
-      name: CONTEXT_NAME,
-      order: CONTEXT_ORDER,
-      text: renderLegacyContext,
-    })
-  }
-
-  // 记录当轮用户消息：DSH 先组装提示词、再走 agent/pre-step，
-  // 所以召回必须在 agent/inbox/claimed 这个更早的同步钩子里取文本。
+  ctx.systemPrompt.context({
+    name: CARD_CONTEXT_NAME,
+    order: CARD_ORDER,
+    interpolate: false,
+    text: cardText,
+  })
   if (typeof ctx.on === 'function') {
     ctx.effect(() => {
-      const dispose = ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
-        if (!agent || !message) return
-        const rt = runtimeOf(agent)
-        if (rt === null) return
-        if (message.source?.kind !== undefined && message.source.kind !== 'user') return
-        rt.turn = Number.isFinite(turn) ? turn : rt.turn + 1
-        rt.text = Array.isArray(message.content)
-          ? message.content.filter((block) => block?.type === 'text').map((block) => block.text).join('\n').slice(0, 2000)
-          : ''
+      const dispose = ctx.on('agent/inbox/claimed', ({ agent }) => {
+        const sid = agent?.session?.id ?? agent?.id
+        if (!sid) return
+        try {
+          const role = resolveSessionRole(read(), sid)
+          const expected = Boolean(role)
+          if (cardSeen.has(sid)) cardWarning = ''
+          else if (cardExpected.has(sid)) cardWarning = '角色卡 context 未进入本次请求；请检查预设的 includeRuntimeContext 是否为 true'
+          cardSeen.delete(sid)
+          if (expected) cardExpected.add(sid)
+          else { cardExpected.delete(sid); cardWarning = '' }
+        } catch { /* diagnostic only */ }
       })
       return () => { try { dispose?.() } catch { /* ignore */ } }
-    }, 'dsh-cosplay: recall cursor')
-
-    ctx.effect(() => {
-      const dispose = ctx.on('session/disposed', (session) => {
-        runtimeStates.delete(session)
-      })
-      return () => { try { dispose?.() } catch { /* ignore */ } }
-    }, 'dsh-cosplay: runtime cleanup')
+    }, 'dsh-cosplay: card injection check')
   }
 
-  // ── 全局工具（角色库管理；不自动改卡） ────────────────────────────────────
-
-  const entriesOf = (role) => [...(role.lore ?? []), ...(role.scenes ?? [])]
-
-  /** 目录文本：让模型知道「有什么」，不灌正文。 */
-  const buildIndex = (role, maxChars = 1200) => {
-    const entries = entriesOf(role)
-    const lines = [`# ${role.name} (${role.id})`]
-    lines.push('', `核心：${role.core?.identity ? summarize(role.core.identity, 80) : '（空）'}`)
-    if (role.play?.style) lines.push(`扮演方式：${summarize(role.play.style, 60)}`)
-    lines.push('', `条目 ${entries.length} 条：`)
-    const sorted = [...entries].sort((a, b) => (b.priority ?? 50) - (a.priority ?? 50))
-    let used = lines.join('\n').length
-    for (const entry of sorted) {
-      const row = `- \`${entry.id}\` ${entry.title}｜${entry.always ? '常驻' : '按需'}｜priority ${entry.priority ?? 50}｜${entry.content.length} 字${entry.keys.length ? `｜关键词 ${entry.keys.join('/')}` : ''}`
-      if (used + 1 + row.length > maxChars) {
-        lines.push('（目录不完整；内容仍可通过 cosplay_recall 读取）')
-        break
-      }
-      lines.push(row)
-      used += 1 + row.length
-    }
-    if (entries.length === 0) lines.push('（无条目；内容都在核心设定里）')
-    return lines.join('\n')
-  }
-
-  const findEntry = (role, entryId) => entriesOf(role).find((entry) => entry.id === entryId) ?? null
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_index',
-    description:
-      '查看一张角色卡的目录：核心摘要 + 全部条目（id、标题、常驻/按需、优先级、长度、关键词）。不返回正文。' +
-      '需要核对设定、或用户提到卡里可能有的内容时，先调用本工具，再用 cosplay_recall 取正文。只读操作。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '角色 id（可从 cosplay_list 获取）。' },
-      },
-      required: ['id'],
-    },
-    output: textOutput,
-    async execute(args) {
-      const role = findRole(read(), args.id)
-      return role ? buildIndex(role) : `未找到角色: ${args.id}`
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_recall',
-    description:
-      '读取角色卡中某一条目的正文（单条）。先用 cosplay_index 查看条目 id。不要凭记忆复述设定，需要时调用本工具。只读操作。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '角色 id。' },
-        entryId: { type: 'string', description: '条目 id（从 cosplay_index 获取）。' },
-      },
-      required: ['id', 'entryId'],
-    },
-    output: textOutput,
-    async execute(args) {
-      const role = findRole(read(), args.id)
-      if (!role) return `未找到角色: ${args.id}`
-      const entry = findEntry(role, args.entryId)
-      return entry ? renderEntry(entry) : `未找到条目: ${args.entryId}（用 cosplay_index 查看可用条目）`
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_preview',
-    description:
-      '预览某角色实际注入的内容：系统提示词里的核心文本，以及（可选）给一条示例消息时本轮会召回的条目。用于排错与确认预算。只读操作。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '角色 id。' },
-        sampleText: { type: 'string', description: '可选。用于测试召回的示例用户消息。' },
-      },
-      required: ['id'],
-    },
-    output: textOutput,
-    async execute(args) {
-      const state = read()
-      const role = findRole(state, args.id)
-      if (!role) return `未找到角色: ${args.id}`
-      const core = renderCore(role, { slotSchema: state.slotSchema })
-      const sample = typeof args.sampleText === 'string' ? args.sampleText : ''
-      const recall = sample
-        ? renderRecallEntries(activate(role, sample, 1, { until: new Map(), cooldownUntil: new Map() }), 800)
-        : ''
-      return [
-        `【系统提示词 section】${core.length} 字`,
-        core,
-        recall ? `\n【本轮召回】${recall.length} 字\n${recall}` : '\n（未提供示例消息，跳过召回）',
-      ].join('\n')
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_note',
-    description:
-      `更新当前会话的「本场提示」（≤${SESSION_NOTE_MAX} 字，第三人称概要）。只在场景、时间、地点、关系或目标发生明显变化时调用；` +
-      '不要每轮调用，不要写角色卡内容。它只影响当前会话，下一轮就会随上下文注入。空串表示清除。',
-    parameters: {
-      type: 'object',
-      properties: {
-        text: { type: 'string', description: `新的本场提示（≤${SESSION_NOTE_MAX} 字）；空串表示清除。` },
-      },
-      required: ['text'],
-    },
-    output: textOutput,
-    async execute(args, exec) {
-      const agent = exec?.agent
-      // 与注入侧保持一致：只认 session.id；不再回退到 agent.id，
-      // 否则可能出现"写进去了但永远不注入"的静默不一致。
-      const sessionId = agent?.session?.id
-      if (typeof sessionId !== 'string' || !sessionId) {
-        return '无法确定当前会话（缺少 agent.session.id），未更新本场提示。'
-      }
-      const text = typeof args.text === 'string' ? args.text.trim().slice(0, SESSION_NOTE_MAX) : ''
-      await write((state) => setSessionNote(state, sessionId, text))
-      return text ? `已更新本场提示（${text.length} 字）。` : '已清除本场提示。'
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_show',
-    description: '（兼容旧名）查看角色卡目录，等价于 cosplay_index。只读操作。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '角色 id（可从 cosplay_list 获取）。' },
-      },
-      required: ['id'],
-    },
-    output: textOutput,
-    async execute(args) {
-      const role = findRole(read(), args.id)
-      return role ? buildIndex(role) : `未找到角色: ${args.id}`
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_list',
-    description: '列出角色库中全部角色（含 id、名称、字段数），以及各会话当前绑定的角色，并显示总开关状态。只读操作，任何时候都可用。',
-    parameters: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
-    output: textOutput,
-    async execute() {
-      const state = read()
-      const head = state.enabled ? 'Cosplay 总开关：开启' : 'Cosplay 总开关：关闭（所有会话都不扮演）'
-      const lines = [head]
-      if (state.roles.length === 0) {
-        lines.push('角色库为空。')
-      } else {
-        lines.push('', '角色库：')
-        for (const r of state.roles) {
-          const n = [...(r.lore ?? []), ...(r.scenes ?? [])].length
-          lines.push(`  ${r.emoji ?? ''} ${r.name} (${r.id}) — 核心${r.core?.identity ? '有' : '空'} / ${n} 个条目`)
-        }
-      }
-      const bound = Object.entries(state.sessionStates).filter(([, st]) => st.enabled && st.roleId)
-      if (bound.length > 0) {
-        lines.push('', '已绑定角色的会话：')
-        for (const [sessionId, st] of bound) {
-          const role = findRole(state, st.roleId)
-          lines.push(`  ${sessionId} → ${role ? role.name : st.roleId}`)
-        }
-      }
-      return lines.join('\n')
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_upsert',
-    description:
-      '创建或更新一个角色卡。v5 结构：slots（固定槽位：身份/意识/性格/语气/用户档案/守则/行为）、play（扮演方式/示例/深度提示）、lore[]（设定知识条目）、scenes[]（剧情片段条目）；' +
-      '条目含 keys（触发词）、exclude（排除词）、content、priority、always（常驻）、sticky/cooldown。' +
-      '兼容旧结构 fields[]：每项 { label, value }，未提供 v5 结构时按标签自动迁移。' +
-      'name 必填；emoji 与 system_prompt 可选。这是唯一写入角色库的入口 —— 除非用户明确要求，否则不要主动调用。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '既有角色 id；省略表示新建。' },
-        name: { type: 'string', description: '角色显示名（必填）。' },
-        emoji: { type: 'string', description: '可选缩略标记（仅用于内部标识，界面不展示）。' },
-        system_prompt: { type: 'string', description: '总体扮演指令（可选，原样置于核心文本开头）。' },
-        core: {
-          type: 'object',
-          description: '核心设定：identity / personality / voice / rules[]。',
-          properties: {
-            identity: { type: 'string', description: '身份与背景。' },
-            personality: { type: 'string', description: '性格。' },
-            voice: { type: 'string', description: '语气、自称、称呼、口癖。' },
-            rules: { type: 'array', items: { type: 'string' }, description: '硬规则清单。' },
-          },
-        },
-        play: {
-          type: 'object',
-          description: '扮演方式：style（描写优先级/长度权衡/视角）、examples（示例对话）、note（每轮末尾的深度提示）。',
-          properties: {
-            style: { type: 'string' },
-            examples: { type: 'string' },
-            note: { type: 'string', description: '每轮末尾注入的短提示（≤200 字），例如视角/句式/篇幅要求。' },
-          },
-        },
-        lore: {
-          type: 'array',
-          description: '设定知识条目。',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string' },
-              title: { type: 'string' },
-              keys: { type: 'array', items: { type: 'string' }, description: '触发词。' },
-              exclude: { type: 'array', items: { type: 'string' }, description: '排除词。' },
-              content: { type: 'string' },
-              priority: { type: 'number' },
-              always: { type: 'boolean' },
-              sticky: { type: 'number' },
-              cooldown: { type: 'number' },
-            },
-            required: ['content'],
-          },
-        },
-        scenes: {
-          type: 'array',
-          description: '剧情片段条目（结构同 lore）。',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string' },
-              title: { type: 'string' },
-              keys: { type: 'array', items: { type: 'string' } },
-              exclude: { type: 'array', items: { type: 'string' } },
-              content: { type: 'string' },
-              priority: { type: 'number' },
-              always: { type: 'boolean' },
-              sticky: { type: 'number' },
-              cooldown: { type: 'number' },
-            },
-            required: ['content'],
-          },
-        },
-        slots: {
-          type: 'object',
-          description: '固定槽位内容：{ identity, consciousness, personality, voice, userProfile, rules, behavior }，值为纯文本。rules 用换行分隔每条。',
-          additionalProperties: { type: 'string' },
-        },
-        fields: {
-          type: 'array',
-          description: '旧结构字段数组（兼容）。每项包含 label 与 value；没有 v5 结构时按标签自动迁移。',
-          items: {
-            type: 'object',
-            properties: {
-              label: { type: 'string', description: '字段标题。' },
-              value: { type: 'string', description: '字段内容。' },
-            },
-            required: ['label'],
-          },
-        },
-      },
-      required: ['name'],
-    },
-    output: textOutput,
-    async execute(args) {
-      const state = read()
-      const id = args.id || nextId(state, args.name)
-      const fields = Array.isArray(args.fields)
-        ? args.fields
-            .filter((f) => f && typeof f === 'object')
-            .map((f) => ({
-              key: nextFieldKey(),
-              label: typeof f.label === 'string' ? f.label : '',
-              value: typeof f.value === 'string' ? f.value : '',
-            }))
-            .filter((f) => f.label.trim() || f.value.trim())
-        : []
-      const next = upsertRole(state, {
-        id,
-        name: args.name,
-        emoji: args.emoji,
-        system_prompt: args.system_prompt,
-        slots: args.slots,
-        slotsEdited: args.slots !== undefined,
-        fields,
-        core: args.core,
-        play: args.play,
-        lore: args.lore,
-        scenes: args.scenes,
-      })
-      await write(next)
-      const role = findRole(next, id)
-      const entries = [...(role.lore ?? []), ...(role.scenes ?? [])]
-      return `已保存角色「${role.name}」(${role.id})：核心${role.core?.identity ? '已设置' : '为空'}，${entries.length} 个条目${entries.length ? `（${entries.map((e) => e.title).join(' / ')}）` : ''}`
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'cosplay_remove',
-    description: '从角色库删除一个角色（角色库管理）。会同时解除所有会话对该角色的绑定。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '要删除的角色 id。' },
-      },
-      required: ['id'],
-    },
-    output: textOutput,
-    async execute(args) {
-      const state = read()
-      if (!findRole(state, args.id)) return `未找到角色: ${args.id}`
-      await write(removeRole(state, args.id))
-      return `已删除角色 ${args.id}。`
-    },
-  }))
-
-  console.log(`[dsh-cosplay-script] cosplay-core activated (entry=${ENTRY_ID}, mode=${injectionMode()}, scope=session)`)
+  console.log(`[dsh-cosplay-script] cosplay-core activated (entry=${ENTRY_ID}, mode=context, scope=session)`)
 }
