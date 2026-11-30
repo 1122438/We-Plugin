@@ -1,7 +1,7 @@
 /**
  * dsh-cosplay-script — 主机侧核心插件（组合行 id: cosplay-core）。
  *
- * 当前版本（v1.0.2 / 卡 v7）。与上游 0.5.1 的关键差异：
+ * 当前版本（v2.0.0 / 卡 v7）。与上游 0.5.1 的关键差异：
  *
  *   1. **注入方式：卡走隐藏 runtime context**
  *      标准/深度对话都通过 `cosplay:card` context 注入，用户界面不可见；

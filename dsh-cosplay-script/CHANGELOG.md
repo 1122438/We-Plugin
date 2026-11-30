@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.2（2026-11-30）
+## 2.0.0（2026-11-30）
 
 - 状态文件 v2：`sessions` 为 canonical，旧 `sessionStates` 读时迁移。
 

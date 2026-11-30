@@ -1,6 +1,6 @@
 {
   "name": "we-plugin",
-  "version": "1.0.2",
+  "version": "2.0.0",
   "private": true,
   "description": "DeepSeek Harness 插件集合。首个插件：dsh-cosplay-script（会话剧本）。",
   "repository": {

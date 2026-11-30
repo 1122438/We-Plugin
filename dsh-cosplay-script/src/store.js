@@ -1,7 +1,7 @@
 /**
  * dsh-cosplay-script — 纯函数角色库逻辑（零依赖，可独立测试）。
  *
- * 当前模型（v1.0.2 / 卡 v7）：
+ * 当前模型（v2.0.0 / 卡 v7）：
  *   1. **小卡固定字段**：identity / consciousness / traits / voice / userView；
  *   2. **大卡自由正文**：body；
  *   3. **每张卡独立 roleplayPrompt**，渲染时接在卡尾；
